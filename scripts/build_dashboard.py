@@ -17,23 +17,25 @@ Usage:
 """
 from __future__ import annotations
 
-import json
-import sys
 import csv
+import json
 import shutil
-from datetime import datetime, timezone
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
-import networkx as nx
 import geopandas as gpd
-from shapely.geometry import Point, box
+import networkx as nx
+import numpy as np
+from shapely.geometry import box
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from smartcity_gis import (  # noqa: E402
-    create_fishnet, compute_walkability, fifteen_min_city_score,
+    compute_walkability,
+    create_fishnet,
+    fifteen_min_city_score,
 )
 from smartcity_gis.accessibility import AccessibilityAnalyzer  # noqa: E402
 
@@ -72,7 +74,7 @@ def build():
     source_metadata=json.loads((data_dir/'metadata.json').read_text(encoding='utf8'))
     source_year=int(source_metadata['fetchedAt'][:4])
     YEARS[:]=[source_year]
-    built_at=datetime.now(timezone.utc).isoformat()
+    built_at=datetime.now(UTC).isoformat()
 
     boundary = make_boundary()
     pois = make_pois()

@@ -1,156 +1,715 @@
 #!/usr/bin/env python3
-"""Receive OSM node POIs and selected highway centerlines from read-only Overpass."""
+"""Fetch an OpenStreetMap snapshot for the walkability dashboard.
+
+Why this module is written defensively
+--------------------------------------
+The monthly ``Refresh OSM dashboard data`` workflow runs once and cannot be
+retried by a human. A single hard-coded Overpass endpoint therefore turned a
+one-off outage into a failed refresh (2026-12-02: ``curl: (7) Failed to
+connect to overpass-api.de port 443``). Overpass mirrors fail independently:
+they hang, refuse connections, rate-limit with HTTP 429 and return 504 when a
+query is too heavy. This module treats those as expected conditions:
+
+* **mirror failover** — every attempt moves to the next endpoint in the list;
+* **bounded retries** — exponential backoff with jitter, honouring
+  ``Retry-After`` from the server;
+* **error classification** — connection problems / 429 / 5xx are transient and
+  retried, while a malformed query (4xx) fails fast instead of hammering four
+  mirrors with a request that can never succeed;
+* **auditability** — every attempt lands in a receipt written next to the raw
+  payload, so a later reader can tell which mirror answered and when;
+* **all-or-nothing publication** — the published snapshot is only replaced
+  after all four bounding boxes answer *and* validate.
+
+The module is importable on purpose (``scripts`` is a plain directory) so the
+parsing, retry and failover rules can be unit-tested without the network.
+"""
 
 from __future__ import annotations
 
-import json
-import math
 import argparse
 import hashlib
+import itertools
+import json
+import math
 import os
-import subprocess
+import random
+import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "actual"
 BBOX = "37.480,127.020,37.520,127.080"
 ROAD_BBOXES = [
-    "37.480,127.020,37.500,127.050", "37.480,127.050,37.500,127.080",
-    "37.500,127.020,37.520,127.050", "37.500,127.050,37.520,127.080",
+    "37.480,127.020,37.500,127.050",
+    "37.480,127.050,37.500,127.080",
+    "37.500,127.020,37.520,127.050",
+    "37.500,127.050,37.520,127.080",
 ]
 
-def request_map(bbox: str, raw_dir: Path) -> tuple[ET.Element, dict]:
-    query = (f'[out:xml][timeout:60];('
-             f'node({bbox})[amenity~"^(cafe|restaurant|fast_food|school|kindergarten|college|university|hospital|clinic|doctors|pharmacy|library)$"];'
-             f'node({bbox})[leisure~"^(park|garden|playground)$"];'
-             f'node({bbox})[railway~"^(station|subway_entrance)$"];'
-             f'node({bbox})[highway=bus_stop];node({bbox})[public_transport=platform];node({bbox})[shop];'
-             f'way({bbox})[highway~"^(primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|path|steps)$"];'
-             ');(._;>;);out meta;')
-    url = "https://overpass-api.de/api/interpreter"
-    started = datetime.now(timezone.utc).isoformat()
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["curl", "-fLsS", "--max-time", "80", "--user-agent", "StargateResearchGIS/0.3 (https://stargateedu.co.kr/research/)",
-         "--get", "--data-urlencode", "data="+query, url],
-        check=False, capture_output=True,
+#: Overpass mirrors in preference order. Every entry serves the *global* planet
+#: (a regional extract such as overpass.osm.ch would silently return an empty
+#: result for Seoul). ``overpass-api.de`` is the reference instance but also the
+#: one that refused connections to the runner on 2026-12-02, so the fetch never
+#: depends on it alone. Override with ``--endpoints`` or ``$OVERPASS_ENDPOINTS``.
+DEFAULT_ENDPOINTS: tuple[str, ...] = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+)
+
+USER_AGENT = "smartcity-gis/0.5 (+https://github.com/DongsooJung/smart-city-gis)"
+
+#: HTTP statuses that mean "try again later" rather than "this request is wrong".
+RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+DEFAULT_MAX_ATTEMPTS = 8
+
+WALK_HIGHWAYS = frozenset(
+    {
+        "primary",
+        "secondary",
+        "tertiary",
+        "residential",
+        "unclassified",
+        "service",
+        "living_street",
+        "pedestrian",
+        "footway",
+        "path",
+        "steps",
+    }
+)
+
+
+# ----------------------------------------------------------------------
+# Errors
+# ----------------------------------------------------------------------
+class OverpassError(RuntimeError):
+    """Base class for every failure raised while collecting OSM data."""
+
+
+class OverpassUnavailable(OverpassError):
+    """Every endpoint and every retry was exhausted (transient condition)."""
+
+
+class OverpassQueryRejected(OverpassError):
+    """The server rejected the query itself; retrying cannot help."""
+
+
+# ----------------------------------------------------------------------
+# HTTP plumbing (injectable for tests)
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class HttpResponse:
+    """Status, body and headers of one HTTP response."""
+
+    status: int
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+def http_post(
+    endpoint: str,
+    payload: bytes,
+    timeout: float,
+    user_agent: str = USER_AGENT,
+) -> HttpResponse:
+    """POST an Overpass query and return the raw response.
+
+    POST is used instead of GET because the query contains four feature
+    selectors for four bounding boxes and easily exceeds a comfortable URL
+    length. ``urllib`` is used instead of shelling out to ``curl`` so that
+    status codes and headers are available to the retry logic.
+    """
+    request = urllib.request.Request(
+        endpoint,
+        data=payload,
+        method="POST",
+        headers={
+            "User-Agent": user_agent,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
     )
-    received = datetime.now(timezone.utc).isoformat()
-    if result.returncode:
-        error=result.stderr.decode('utf8',errors='replace')[-600:]
-        failure={'url':url,'query':query,'startedAt':started,'failedAt':received,'curlReturnCode':result.returncode,'error':error}
-        (raw_dir/(bbox.replace(',','_')+'.failure.json')).write_text(json.dumps(failure,indent=2)+'\n',encoding='utf8')
-        raise RuntimeError(f'OSM request failed: {error.strip()}; existing snapshot retained')
-    (raw_dir / (bbox.replace(',', '_')+'.osm.xml')).write_bytes(result.stdout)
-    root = ET.fromstring(result.stdout)
-    if root.tag != 'osm' or root.find('remark') is not None or root.find('error') is not None:
-        raise ValueError('Incomplete OSM response; existing snapshot retained')
-    meta = root.find('meta')
-    osm_base = meta.get('osm_base') if meta is not None else None
-    if not osm_base or not root.findall('node') or not root.findall('way'):
-        raise ValueError('Missing source timestamp/nodes/ways')
-    receipt={'url':url,'method':'GET','query':query,'bbox':bbox,'startedAt':started,
-                  'receivedAt':received,'osmBaseTimestamp':osm_base,
-                  'bytes':len(result.stdout),'sha256':hashlib.sha256(result.stdout).hexdigest()}
-    (raw_dir/(bbox.replace(',','_')+'.receipt.json')).write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf8')
-    return root,receipt
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return HttpResponse(
+            status=int(response.status),
+            body=response.read(),
+            headers={k.lower(): v for k, v in response.headers.items()},
+        )
 
 
-def category(tags: dict) -> str | None:
+# ----------------------------------------------------------------------
+# Retry policy
+# ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded retry policy for transient Overpass failures.
+
+    ``max_attempts`` counts HTTP attempts across *all* mirrors, not attempts
+    per mirror: with four endpoints and the default of eight attempts each
+    mirror gets two chances before the refresh gives up.
+    """
+
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    base_delay: float = 5.0
+    max_delay: float = 60.0
+    jitter: float = 0.25
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        if self.base_delay < 0 or self.max_delay < 0:
+            raise ValueError("delays must be non-negative")
+        if not 0.0 <= self.jitter < 1.0:
+            raise ValueError("jitter must be in [0, 1)")
+
+    def delay_for(self, attempt: int, retry_after: float | None = None) -> float:
+        """Seconds to wait after failed ``attempt`` (0-indexed)."""
+        if retry_after is not None and retry_after >= 0:
+            return min(self.max_delay, retry_after)
+        backoff = min(self.max_delay, self.base_delay * (2**attempt))
+        return backoff * (1.0 + random.uniform(0.0, self.jitter))
+
+
+def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        # Retry-After may also be an HTTP date; fall back to normal backoff.
+        return None
+
+
+# ----------------------------------------------------------------------
+# Query construction
+# ----------------------------------------------------------------------
+def build_query(bbox: str) -> str:
+    """Overpass QL for tagged node POIs plus selected highway centrelines.
+
+    ``out meta`` keeps the ``osm_base`` timestamp needed to prove which OSM
+    planet snapshot the data came from.
+    """
+    amenity = (
+        "^(cafe|restaurant|fast_food|school|kindergarten|college|university|"
+        "hospital|clinic|doctors|pharmacy|library)$"
+    )
+    leisure = "^(park|garden|playground)$"
+    railway = "^(station|subway_entrance)$"
+    highway = "|".join(sorted(WALK_HIGHWAYS))
+    return (
+        f"[out:xml][timeout:60];("
+        f'node({bbox})[amenity~"{amenity}"];'
+        f'node({bbox})[leisure~"{leisure}"];'
+        f'node({bbox})[railway~"{railway}"];'
+        f"node({bbox})[highway=bus_stop];"
+        f"node({bbox})[public_transport=platform];"
+        f"node({bbox})[shop];"
+        f'way({bbox})[highway~"^({highway})$"];'
+        ");(._;>;);out meta;"
+    )
+
+
+# ----------------------------------------------------------------------
+# Resilient fetch
+# ----------------------------------------------------------------------
+@dataclass
+class FetchOutcome:
+    """Raw bytes, parsed tree and the receipt describing how they were obtained."""
+
+    body: bytes
+    root: ET.Element
+    receipt: dict
+
+
+def fetch_overpass(
+    bbox: str,
+    *,
+    endpoints: Sequence[str] = DEFAULT_ENDPOINTS,
+    policy: RetryPolicy | None = None,
+    timeout: float = 90.0,
+    transport: Callable[[str, bytes, float], HttpResponse] = http_post,
+    sleep: Callable[[float], None] = time.sleep,
+) -> FetchOutcome:
+    """Fetch one bounding box, failing over across mirrors.
+
+    Raises:
+        OverpassQueryRejected: the query itself is invalid (4xx, not 429).
+        OverpassUnavailable: every attempt failed for a transient reason.
+    """
+    if not endpoints:
+        raise ValueError("at least one Overpass endpoint is required")
+    policy = policy or RetryPolicy()
+    query = build_query(bbox)
+    payload = b"data=" + urllib.parse.quote_plus(query).encode()
+    started = datetime.now(UTC).isoformat()
+    attempts: list[dict] = []
+
+    for attempt in range(policy.max_attempts):
+        endpoint = endpoints[attempt % len(endpoints)]
+        attempt_started = datetime.now(UTC).isoformat()
+        try:
+            response = transport(endpoint, payload, timeout)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            attempts.append(
+                {
+                    "url": endpoint,
+                    "attempt": attempt + 1,
+                    "startedAt": attempt_started,
+                    "outcome": "connection-error",
+                    "error": f"{type(exc).__name__}: {reason}",
+                }
+            )
+            retry_after = None
+        else:
+            if response.status == 200 and response.body:
+                # A mirror can answer 200 with an HTML error page or a runtime
+                # error inside <osm>. That is a failure of *this* mirror, so the
+                # next one gets a turn instead of aborting the refresh.
+                try:
+                    root = validate_osm_payload(response.body)
+                except ValueError as exc:
+                    attempts.append(
+                        {
+                            "url": endpoint,
+                            "attempt": attempt + 1,
+                            "startedAt": attempt_started,
+                            "outcome": "invalid-payload",
+                            "httpStatus": response.status,
+                            "error": str(exc)[:300],
+                        }
+                    )
+                    retry_after = None
+                else:
+                    attempts.append(
+                        {
+                            "url": endpoint,
+                            "attempt": attempt + 1,
+                            "startedAt": attempt_started,
+                            "outcome": "ok",
+                            "httpStatus": response.status,
+                            "bytes": len(response.body),
+                        }
+                    )
+                    receipt = {
+                        "method": "POST",
+                        "query": query,
+                        "bbox": bbox,
+                        "startedAt": started,
+                        "receivedAt": datetime.now(UTC).isoformat(),
+                        "endpoint": endpoint,
+                        "attempt": attempt + 1,
+                        "attempts": attempts,
+                        "bytes": len(response.body),
+                        "sha256": hashlib.sha256(response.body).hexdigest(),
+                        "contentType": response.headers.get("content-type"),
+                        "osmBaseTimestamp": root.find("meta").get("osm_base"),
+                    }
+                    return FetchOutcome(body=response.body, root=root, receipt=receipt)
+            else:
+                excerpt = response.body[:300].decode("utf8", errors="replace").strip()
+                outcome = "empty-body" if response.status == 200 else "http-error"
+                attempts.append(
+                    {
+                        "url": endpoint,
+                        "attempt": attempt + 1,
+                        "startedAt": attempt_started,
+                        "outcome": outcome,
+                        "httpStatus": response.status,
+                        "error": excerpt or "empty response body",
+                    }
+                )
+                # A 200 with an empty body is a truncated answer, not a bad request.
+                if response.status not in RETRYABLE_STATUS and response.status != 200:
+                    raise OverpassQueryRejected(
+                        f"Overpass rejected the query with HTTP {response.status} "
+                        f"({endpoint}): {excerpt}"
+                    )
+                retry_after = _parse_retry_after(response.headers)
+
+        if attempt + 1 < policy.max_attempts:
+            sleep(policy.delay_for(attempt, retry_after))
+        if attempt + 1 == policy.max_attempts:
+            break
+
+    last = attempts[-1]["error"] if attempts else "no attempts made"
+    raise OverpassUnavailable(
+        f"All {len(attempts)} Overpass attempts failed for bbox {bbox}; last error: {last}"
+    )
+
+
+def validate_osm_payload(body: bytes) -> ET.Element:
+    """Parse and sanity-check an Overpass XML payload.
+
+    A 200 response is not enough: Overpass reports runtime problems inside an
+    `<remark>` element or returns an empty document when a query times out.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise ValueError(f"Overpass returned unparseable XML: {exc}") from exc
+    if root.tag != "osm":
+        raise ValueError(f"Expected <osm> root element, got <{root.tag}>")
+    remark = root.find("remark")
+    if remark is not None:
+        raise ValueError(
+            f"Incomplete OSM response (server remark): {(remark.text or '').strip()[:300]}"
+        )
+    if root.find("error") is not None:
+        raise ValueError("Incomplete OSM response: <error> element present")
+    meta = root.find("meta")
+    osm_base = meta.get("osm_base") if meta is not None else None
+    if not osm_base:
+        raise ValueError("Missing OSM source timestamp (meta/osm_base)")
+    if not root.findall("node") or not root.findall("way"):
+        raise ValueError("Missing source nodes/ways")
+    return root
+
+
+def request_map(
+    bbox: str,
+    raw_dir: Path,
+    *,
+    endpoints: Sequence[str] = DEFAULT_ENDPOINTS,
+    policy: RetryPolicy | None = None,
+    timeout: float = 90.0,
+    transport: Callable[[str, bytes, float], HttpResponse] = http_post,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[ET.Element, dict]:
+    """Fetch one bbox, keep the raw payload and receipt, return the parsed tree."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        outcome = fetch_overpass(
+            bbox,
+            endpoints=endpoints,
+            policy=policy,
+            timeout=timeout,
+            transport=transport,
+            sleep=sleep,
+        )
+        root = outcome.root
+    except OverpassError as exc:
+        _write_failure(raw_dir, bbox, str(exc))
+        raise
+    except ValueError as exc:
+        _write_failure(raw_dir, bbox, str(exc))
+        raise
+
+    stem = bbox.replace(",", "_")
+    (raw_dir / f"{stem}.osm.xml").write_bytes(outcome.body)
+    (raw_dir / f"{stem}.receipt.json").write_text(
+        json.dumps(outcome.receipt, indent=2) + "\n", encoding="utf8"
+    )
+    return root, outcome.receipt
+
+
+def _write_failure(raw_dir: Path, bbox: str, message: str) -> None:
+    failure = {
+        "bbox": bbox,
+        "failedAt": datetime.now(UTC).isoformat(),
+        "error": message,
+    }
+    (raw_dir / (bbox.replace(",", "_") + ".failure.json")).write_text(
+        json.dumps(failure, indent=2) + "\n", encoding="utf8"
+    )
+
+
+# ----------------------------------------------------------------------
+# Parsing
+# ----------------------------------------------------------------------
+def category(tags: dict[str, str]) -> str | None:
+    """Map OSM tags to the dashboard's POI categories."""
     amenity = tags.get("amenity")
-    if amenity == "cafe": return "cafe"
-    if amenity in {"restaurant", "fast_food"}: return "restaurant"
-    if amenity in {"school", "kindergarten", "college", "university"}: return "school"
-    if amenity in {"hospital", "clinic", "doctors", "pharmacy"}: return "hospital"
-    if amenity == "library": return "library"
-    if tags.get("leisure") in {"park", "garden", "playground"}: return "park"
-    if tags.get("railway") in {"station", "subway_entrance"}: return "subway"
-    if tags.get("highway") == "bus_stop" or tags.get("public_transport") == "platform": return "bus_stop"
-    if tags.get("shop") in {"supermarket", "convenience", "greengrocer"}: return "grocery"
-    if tags.get("shop"): return "shopping"
+    if amenity == "cafe":
+        return "cafe"
+    if amenity in {"restaurant", "fast_food"}:
+        return "restaurant"
+    if amenity in {"school", "kindergarten", "college", "university"}:
+        return "school"
+    if amenity in {"hospital", "clinic", "doctors", "pharmacy"}:
+        return "hospital"
+    if amenity == "library":
+        return "library"
+    leisure = tags.get("leisure")
+    if leisure in {"park", "garden", "playground"}:
+        return "park"
+    if tags.get("railway") in {"station", "subway_entrance"}:
+        return "subway"
+    if tags.get("highway") == "bus_stop" or tags.get("public_transport") == "platform":
+        return "bus_stop"
+    if tags.get("shop") in {"supermarket", "convenience", "greengrocer"}:
+        return "grocery"
+    if tags.get("shop"):
+        return "shopping"
     return None
 
 
-def tags_of(element: ET.Element) -> dict:
+def tags_of(element: ET.Element) -> dict[str, str]:
+    """Collect an element's ``<tag k= v=>`` children as a dict."""
     return {tag.attrib["k"]: tag.attrib["v"] for tag in element.findall("tag")}
 
 
-def pois(payloads: list[ET.Element]) -> dict:
-    features, seen = [], {}
-    south,west,north,east=map(float,BBOX.split(','))
+def pois(payloads: Iterable[ET.Element]) -> dict:
+    """Build a POI FeatureCollection from one or more Overpass responses.
+
+    Node IDs are the identity: two distinct nodes at identical coordinates are
+    two facilities, while the same node appearing in two adjacent bbox
+    responses is deduplicated. A node that arrives twice with different
+    coordinates or tags means the mirrors disagree, which is an error rather
+    than something to reconcile silently.
+    """
+    features: list[dict] = []
+    seen: dict[str, tuple] = {}
+    south, west, north, east = map(float, BBOX.split(","))
     for element in (element for payload in payloads for element in payload.findall("node")):
         tags = tags_of(element)
         cat = category(tags)
         lon, lat = float(element.attrib["lon"]), float(element.attrib["lat"])
-        key=element.attrib['id'];signature=(lon,lat,tuple(sorted(tags.items())))
+        key = element.attrib["id"]
+        signature = (lon, lat, tuple(sorted(tags.items())))
         if key in seen:
-            if seen[key]!=signature:raise ValueError('Conflicting node across source responses')
+            if seen[key] != signature:
+                raise ValueError(f"Conflicting node across source responses: {key}")
             continue
-        seen[key]=signature
-        if not cat or not (west<=lon<=east and south<=lat<=north):continue
-        features.append({"type": "Feature", "properties": {"osm_id": element.attrib["id"],
-            "osm_type": "node", "category": cat, "name": tags.get("name")},
-            "geometry": {"type": "Point", "coordinates": [lon, lat]}})
+        seen[key] = signature
+        if not cat or not (west <= lon <= east and south <= lat <= north):
+            continue
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "osm_id": element.attrib["id"],
+                    "osm_type": "node",
+                    "category": cat,
+                    "name": tags.get("name"),
+                },
+                "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            }
+        )
     return {"type": "FeatureCollection", "features": features}
 
 
-def graph(payloads: list[ET.Element]) -> dict:
-    nodes, ways, seen_edges = {}, {}, set()
-    edges = []
+def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Great-circle distance in metres between two WGS84 points."""
+    dy = math.radians(lat2 - lat1)
+    dx = math.radians(lon2 - lon1)
+    h = (
+        math.sin(dy / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dx / 2) ** 2
+    )
+    return 6371000 * 2 * math.atan2(math.sqrt(h), math.sqrt(1 - h))
+
+
+def graph(payloads: Iterable[ET.Element]) -> dict:
+    """Build an undirected walk graph from selected highway centrelines.
+
+    Edges are deduplicated on the unordered node pair so a way that appears in
+    two adjacent bbox responses does not double an edge length. A way that
+    references a node absent from the payload means a truncated response and is
+    reported with the offending way ID.
+    """
+    nodes: dict[int, list[float]] = {}
+    ways: dict[int, list[int]] = {}
     for payload in payloads:
-      for node in payload.findall("node"):
-        key=int(node.attrib['id']);point=[float(node.attrib['lon']),float(node.attrib['lat'])]
-        if key in nodes and nodes[key]!=point:raise ValueError('Conflicting road node coordinates')
-        nodes[key]=point
-      for way in payload.findall("way"):
-        highway = tags_of(way).get("highway")
-        if highway not in {"primary", "secondary", "tertiary", "residential", "unclassified", "service",
-                            "living_street", "pedestrian", "footway", "path", "steps"}: continue
-        key=way.attrib['id'];refs=[int(nd.attrib['ref']) for nd in way.findall('nd')]
-        if key in ways and ways[key]!=refs:raise ValueError('Conflicting way across source responses')
-        ways[key]=refs
-    for refs in ways.values():
-        for a, b in zip(refs, refs[1:]):
-            if a not in nodes or b not in nodes:raise ValueError('Incomplete way nodes')
-            key=tuple(sorted((a,b)))
-            if key in seen_edges:continue
+        for node in payload.findall("node"):
+            key = int(node.attrib["id"])
+            point = [float(node.attrib["lon"]), float(node.attrib["lat"])]
+            if key in nodes and nodes[key] != point:
+                raise ValueError(f"Conflicting road node coordinates: {key}")
+            nodes[key] = point
+        for way in payload.findall("way"):
+            highway = tags_of(way).get("highway")
+            if highway not in WALK_HIGHWAYS:
+                continue
+            key = int(way.attrib["id"])
+            refs = [int(nd.attrib["ref"]) for nd in way.findall("nd")]
+            if key in ways and ways[key] != refs:
+                raise ValueError(f"Conflicting way across source responses: {key}")
+            ways[key] = refs
+
+    edges: list[list] = []
+    seen_edges: set[tuple[int, int]] = set()
+    for way_id, refs in ways.items():
+        for a, b in itertools.pairwise(refs):
+            if a not in nodes or b not in nodes:
+                raise ValueError(
+                    f"Incomplete way nodes: way {way_id} references a missing node"
+                )
+            key = (min(a, b), max(a, b))
+            if key in seen_edges:
+                continue
             seen_edges.add(key)
-            lon1, lat1 = nodes[a]; lon2, lat2 = nodes[b]
-            dy = math.radians(lat2 - lat1); dx = math.radians(lon2 - lon1)
-            h = math.sin(dy/2)**2 + math.cos(math.radians(lat1))*math.cos(math.radians(lat2))*math.sin(dx/2)**2
-            length = 6371000 * 2 * math.atan2(math.sqrt(h), math.sqrt(1-h))
-            if round(length,2)>0:edges.append([a, b, round(length, 2)])
+            lon1, lat1 = nodes[a]
+            lon2, lat2 = nodes[b]
+            length = _haversine_m(lon1, lat1, lon2, lat2)
+            if round(length, 2) > 0:
+                edges.append([a, b, round(length, 2)])
     used = {n for edge in edges for n in edge[:2]}
-    return {"nodes": {str(k): v for k, v in nodes.items() if k in used}, "edges": edges}
+    return {
+        "nodes": {str(k): v for k, v in nodes.items() if k in used},
+        "edges": edges,
+    }
 
 
-def main() -> None:
-    parser=argparse.ArgumentParser();parser.add_argument('--raw-dir',type=Path,default=ROOT/'data/raw/osm');args=parser.parse_args()
-    fetched=[request_map(b,args.raw_dir) for b in ROAD_BBOXES]
-    payloads,receipts=zip(*fetched)
-    poi_data = pois(payloads)
-    road_data = graph(payloads)
-    if not poi_data['features'] or not road_data['edges']:raise ValueError('Empty source snapshot')
-    for feature in poi_data['features']:
-        if not all(math.isfinite(v) for v in feature['geometry']['coordinates']):raise ValueError('Non-finite POI coordinates')
-    if not all(all(math.isfinite(v) for v in point) for point in road_data['nodes'].values()):raise ValueError('Non-finite road coordinates')
-    if not all(math.isfinite(edge[2]) and edge[2]>0 for edge in road_data['edges']):raise ValueError('Invalid edge length')
-    meta = {"sourceMode": "overpass-osm", "source": "OpenStreetMap contributors (ODbL)",
-            "fetchedAt": max(r['receivedAt'] for r in receipts), "bbox": BBOX, "poiCount": len(poi_data["features"]),
-            "nodeCount": len(road_data["nodes"]), "edgeCount": len(road_data["edges"]),
-            "observationDate":None,"sourceResponses":list(receipts),"scope":"OSM tagged node POIs within the study rectangle; distinct node IDs, not unique real-world facilities. Selected highway centerlines; ways/relations are not POIs.",
-            "methodVersion":"osm-node-ids-rectangle-v2","comparability":"Previous coordinate/category-deduplicated counts are not a comparable time series.",
-            "graphLimitations":"Undirected selected-highway graph; foot/access restrictions, crossings and connectivity to actual entrances not verified."}
-    OUT.mkdir(parents=True, exist_ok=True)
-    # Validate all four responses before replacing any published input.
-    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
-        for name,data in [('gangnam_pois.geojson',poi_data),('gangnam_walk_graph.json',road_data),('metadata.json',meta)]:
-            f=Path(tmp)/name;f.write_text(json.dumps(data,ensure_ascii=False,indent=2 if name=='metadata.json' else None)+'\n',encoding='utf8')
-        for name in ['gangnam_pois.geojson','gangnam_walk_graph.json','metadata.json']:os.replace(Path(tmp)/name,OUT/name)
-    print(meta)
+# ----------------------------------------------------------------------
+# Publication
+# ----------------------------------------------------------------------
+def _finite(value: float) -> bool:
+    return math.isfinite(value)
 
 
-if __name__ == "__main__": main()
+def build_snapshot(poi_data: dict, road_data: dict, receipts: Sequence[dict]) -> dict:
+    """Assemble the metadata document that accompanies the published snapshot."""
+    return {
+        "sourceMode": "overpass-osm",
+        "source": "OpenStreetMap contributors (ODbL)",
+        "fetchedAt": max(r["receivedAt"] for r in receipts),
+        "bbox": BBOX,
+        "poiCount": len(poi_data["features"]),
+        "nodeCount": len(road_data["nodes"]),
+        "edgeCount": len(road_data["edges"]),
+        "observationDate": None,
+        "sourceResponses": list(receipts),
+        "scope": (
+            "OSM tagged node POIs within the study rectangle; distinct node IDs, "
+            "not unique real-world facilities. Selected highway centerlines; "
+            "ways/relations are not POIs."
+        ),
+        "methodVersion": "osm-node-ids-rectangle-v3",
+        "comparability": (
+            "Previous coordinate/category-deduplicated counts are not a comparable time series."
+        ),
+        "graphLimitations": (
+            "Undirected selected-highway graph; foot/access restrictions, crossings "
+            "and connectivity to actual entrances not verified."
+        ),
+    }
+
+
+def _validate_snapshot(poi_data: dict, road_data: dict) -> None:
+    if not poi_data["features"]:
+        raise ValueError("Empty source snapshot: no POIs")
+    if not road_data["edges"]:
+        raise ValueError("Empty source snapshot: no road edges")
+    for feature in poi_data["features"]:
+        if not all(_finite(v) for v in feature["geometry"]["coordinates"]):
+            raise ValueError("Non-finite POI coordinates")
+    for point in road_data["nodes"].values():
+        if not all(_finite(v) for v in point):
+            raise ValueError("Non-finite road coordinates")
+    for edge in road_data["edges"]:
+        if not (_finite(edge[2]) and edge[2] > 0):
+            raise ValueError("Invalid edge length")
+
+
+def publish(snapshot: dict, out_dir: Path | None = None) -> None:
+    """Write the three published files atomically.
+
+    Everything is written into a temporary directory inside ``out_dir`` first,
+    so a failure while serialising cannot leave a half-replaced snapshot.
+    """
+    out_dir = OUT if out_dir is None else out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "gangnam_pois.geojson": snapshot["pois"],
+        "gangnam_walk_graph.json": snapshot["graph"],
+        "metadata.json": snapshot["meta"],
+    }
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        for name, data in files.items():
+            indent = 2 if name == "metadata.json" else None
+            (Path(tmp) / name).write_text(
+                json.dumps(data, ensure_ascii=False, indent=indent) + "\n",
+                encoding="utf8",
+            )
+        for name in files:
+            (Path(tmp) / name).replace(out_dir / name)
+
+
+# ----------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------
+def _split_endpoints(value: str | None) -> tuple[str, ...]:
+    if not value:
+        return DEFAULT_ENDPOINTS
+    endpoints = tuple(part.strip() for part in value.split(",") if part.strip())
+    if not endpoints:
+        raise argparse.ArgumentTypeError("--endpoints must list at least one URL")
+    return endpoints
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=ROOT / "data/raw/osm",
+        help="directory for raw payloads, receipts and failure records",
+    )
+    parser.add_argument(
+        "--endpoints",
+        default=os.environ.get("OVERPASS_ENDPOINTS"),
+        help="comma-separated Overpass mirrors in preference order "
+        "(default: $OVERPASS_ENDPOINTS, else the built-in list)",
+    )
+    parser.add_argument("--attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
+    parser.add_argument("--timeout", type=float, default=90.0)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    endpoints = _split_endpoints(args.endpoints)
+    policy = RetryPolicy(max_attempts=args.attempts)
+    try:
+        fetched = [
+            request_map(
+                bbox,
+                args.raw_dir,
+                endpoints=endpoints,
+                policy=policy,
+                timeout=args.timeout,
+            )
+            for bbox in ROAD_BBOXES
+        ]
+        payloads, receipts = zip(*fetched, strict=True)
+        poi_data = pois(payloads)
+        road_data = graph(payloads)
+        _validate_snapshot(poi_data, road_data)
+    except (OverpassError, ValueError) as exc:
+        print(f"OSM refresh aborted; existing snapshot retained. {exc}", file=sys.stderr)
+        return 1
+
+    meta = build_snapshot(poi_data, road_data, receipts)
+    publish({"pois": poi_data, "graph": road_data, "meta": meta})
+    print(
+        json.dumps(
+            {
+                "fetchedAt": meta["fetchedAt"],
+                "poiCount": meta["poiCount"],
+                "nodeCount": meta["nodeCount"],
+                "edgeCount": meta["edgeCount"],
+                "endpoints": [r["endpoint"] for r in receipts],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

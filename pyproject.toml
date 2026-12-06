@@ -93,3 +93,25 @@ where = ["src"]
 
 [tool.setuptools.dynamic]
 version = { attr = "smartcity_gis.__version__" }
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["docs/dashboard", "notebooks"]
+
+[tool.ruff.lint]
+# Lint rules are pinned in-repo so a ruff upgrade cannot change CI silently
+# (the ruff version itself is pinned in the dev extra for the same reason).
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = [
+    "E741",   # `O` is the origin label used in accessibility.py
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+# 대시보드 빌더는 HTML/JS/CSV 문자열을 그대로 담고 있어 줄바꿈·압축 표기가
+# 린트 규칙과 충돌한다. 로직 규칙은 그대로 적용한다.
+"scripts/build_dashboard.py" = ["E501", "E701", "E702"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `Refresh OSM dashboard data` no longer fails on a single Overpass outage. The
+  2026-12-02 run died at `curl: (7) Failed to connect to overpass-api.de port 443`
+  because the collector used one hard-coded endpoint and no retry. The collector now
+  fails over across four global Overpass mirrors, retries transient failures with
+  exponential backoff and jitter, honours `Retry-After`, and treats an HTTP 200 with
+  an HTML/`<remark>` error body as a mirror failure instead of a valid snapshot.
+- A malformed query (HTTP 4xx other than 429) now fails fast with the server's message
+  instead of retrying every mirror.
+
+### Added
+- `FetchReceipt` content per bounding box: endpoint, attempt number, per-attempt
+  outcome (`ok` / `connection-error` / `http-error` / `empty-body` /
+  `invalid-payload`), payload SHA-256 and `osm_base` timestamp.
+- `data/raw/osm/*.failure.json` is written for every failure, including validation
+  failures, and the workflow uploads `data/raw/osm` as a 14-day artifact.
+- CLI flags `--endpoints`, `--attempts`, `--timeout` and `$OVERPASS_ENDPOINTS`.
+- `tests/test_osm_collector.py` expanded from 4 to 30 cases: mirror failover,
+  rate-limit handling, fail-fast on 4xx, payload validation, atomic publication,
+  tag mapping and way/node merge rules.
+
+### Changed
+- `scripts/` is now linted in CI (`ruff check src tests scripts`) with an explicit,
+  in-repo ruff rule set so a ruff upgrade cannot change CI silently.
+
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 

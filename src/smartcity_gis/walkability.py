@@ -211,7 +211,7 @@ def compute_walkability(
 
         # 카테고리별로 가장 가까운(최대 기여) POI만 반영 → Walk Score 방식
         cat_contrib: dict[str, float] = {}
-        for cat, dec in zip(cats, decays):
+        for cat, dec in zip(cats, decays, strict=True):
             w = POI_WEIGHTS.get(cat, 0.0)
             contrib = w * dec
             if contrib > cat_contrib.get(cat, 0.0):

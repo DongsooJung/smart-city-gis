@@ -59,7 +59,11 @@ def create_fishnet(
     grid = gpd.GeoDataFrame({"geometry": cells}, crs=metric_crs)
 
     if clip:
-        union = b.geometry.union_all() if hasattr(b.geometry, "union_all") else b.geometry.unary_union
+        union = (
+            b.geometry.union_all()
+            if hasattr(b.geometry, "union_all")
+            else b.geometry.unary_union
+        )
         mask = grid.intersects(union)
         grid = grid.loc[mask].reset_index(drop=True)
 

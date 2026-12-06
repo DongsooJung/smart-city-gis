@@ -1,5 +1,19 @@
+"""Overpass 수집기 단위 테스트.
+
+검증 축은 네 가지다.
+
+1. **태그 → 카테고리 매핑** — 대시보드 지표의 분모가 되는 규칙.
+2. **응답 병합** — 인접 bbox가 같은 노드·way를 두 번 돌려줘도 값이 변하지 않는다.
+3. **장애조치·재시도** — 2026-12-02 `Refresh OSM dashboard data` 실패
+   (`curl: (7) Failed to connect to overpass-api.de port 443`)의 재발 방지.
+   연결 실패 → 다음 미러, 429 → `Retry-After` 존중, 4xx → 즉시 중단.
+4. **원자적 발행** — 어느 단계에서 실패해도 직전에 공개된 스냅샷은 그대로 남는다.
+"""
+
 import importlib.util
 import json
+import sys
+import urllib.error
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,32 +21,470 @@ from unittest.mock import patch
 
 import pytest
 
-spec=importlib.util.spec_from_file_location('collector',Path(__file__).resolve().parents[1]/'scripts/fetch_osm_data.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+SPEC = importlib.util.spec_from_file_location(
+    "collector", Path(__file__).resolve().parents[1] / "scripts/fetch_osm_data.py"
+)
+m = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = m  # dataclass가 문자열 타입 힌트를 해석하려면 모듈 등록이 필요하다
+SPEC.loader.exec_module(m)
 
-def xml(body):return ET.fromstring('<osm>'+body+'</osm>')
-N1='<node id="1" lon="127.04" lat="37.49"><tag k="amenity" v="cafe"/></node>'
-N2='<node id="2" lon="127.04" lat="37.49"><tag k="amenity" v="cafe"/></node>'
 
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+def xml(body: str) -> ET.Element:
+    """meta가 없는 최소 응답 (파싱 함수 전용)."""
+    return ET.fromstring("<osm>" + body + "</osm>")
+
+
+def valid_xml(body: str = "", osm_base: str = "2026-12-01T00:00:00Z") -> ET.Element:
+    """request_map 검증을 통과하는 응답."""
+    return ET.fromstring(f'<osm version="0.6"><meta osm_base="{osm_base}"/>{body}</osm>')
+
+
+NODE_CAFE = '<node id="1" lon="127.04" lat="37.49"><tag k="amenity" v="cafe"/></node>'
+NODE_CAFE_TWIN = '<node id="2" lon="127.04" lat="37.49"><tag k="amenity" v="cafe"/></node>'
+NODE_OUTSIDE = '<node id="3" lon="128" lat="37.49"><tag k="amenity" v="cafe"/></node>'
+WAY_FOOTWAY = (
+    '<node id="11" lon="127.04" lat="37.49"/><node id="12" lon="127.041" lat="37.49"/>'
+    '<way id="17"><nd ref="11"/><nd ref="12"/><tag k="highway" v="footway"/></way>'
+)
+RECEIPT = {"receivedAt": "2026-12-06T00:00:00Z", "endpoint": "https://example.test/1"}
+
+
+def response(status: int, body: bytes = b"", **headers: str) -> m.HttpResponse:
+    return m.HttpResponse(status=status, body=body, headers=headers)
+
+
+def ok_xml() -> m.HttpResponse:
+    return response(200, ET.tostring(valid_xml(NODE_CAFE + WAY_FOOTWAY)))
+
+
+class Recorder:
+    """transport 대역. 호출 순서대로 응답하거나 예외를 던진다."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.calls = []
+
+    def __call__(self, endpoint: str, payload: bytes, timeout: float) -> m.HttpResponse:
+        self.calls.append((endpoint, payload, timeout))
+        result = self.results[len(self.calls) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class SleepRecorder:
+    def __init__(self):
+        self.delays = []
+
+    def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+# ----------------------------------------------------------------------
+# 1. 태그 → 카테고리
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        ({"amenity": "cafe"}, "cafe"),
+        ({"amenity": "fast_food"}, "restaurant"),
+        ({"amenity": "restaurant"}, "restaurant"),
+        ({"amenity": "kindergarten"}, "school"),
+        ({"amenity": "university"}, "school"),
+        ({"amenity": "pharmacy"}, "hospital"),
+        ({"amenity": "clinic"}, "hospital"),
+        ({"amenity": "library"}, "library"),
+        ({"leisure": "playground"}, "park"),
+        ({"railway": "subway_entrance"}, "subway"),
+        ({"railway": "station"}, "subway"),
+        ({"highway": "bus_stop"}, "bus_stop"),
+        ({"public_transport": "platform"}, "bus_stop"),
+        ({"shop": "supermarket"}, "grocery"),
+        ({"shop": "convenience"}, "grocery"),
+        ({"shop": "clothes"}, "shopping"),
+        ({"amenity": "bank"}, None),
+        ({"highway": "primary"}, None),
+        ({}, None),
+    ],
+)
+def test_category_mapping(tags, expected):
+    assert m.category(tags) == expected
+
+
+def test_amenity_wins_over_shop_when_both_present():
+    """편의점 겸 카페처럼 태그가 겹치면 대분류(amenity)를 먼저 쓴다."""
+    assert m.category({"amenity": "cafe", "shop": "convenience"}) == "cafe"
+
+
+def test_tags_of_returns_key_value_pairs():
+    element = xml(
+        '<node id="9"><tag k="name" v="역삼역"/><tag k="railway" v="station"/></node>'
+    ).find("node")
+    assert element is not None
+    assert m.tags_of(element) == {"name": "역삼역", "railway": "station"}
+
+
+# ----------------------------------------------------------------------
+# 2. 응답 병합
+# ----------------------------------------------------------------------
 def test_colocated_distinct_nodes_survive_but_duplicate_responses_and_outside_points_do_not():
-    p=xml(N1+N2+'<node id="3" lon="128" lat="37.49"><tag k="amenity" v="cafe"/></node>')
-    result=m.pois([p,p]);assert [f['properties']['osm_id'] for f in result['features']]==['1','2']
+    payload = xml(NODE_CAFE + NODE_CAFE_TWIN + NODE_OUTSIDE)
+    result = m.pois([payload, payload])
+    assert [f["properties"]["osm_id"] for f in result["features"]] == ["1", "2"]
+
+
+def test_poi_keeps_name_and_category():
+    payload = xml(
+        '<node id="5" lon="127.05" lat="37.50"><tag k="amenity" v="cafe"/><tag k="name" v="스타벅스 강남"/></node>'
+    )
+    feature = m.pois([payload])["features"][0]
+    assert feature["properties"] == {
+        "osm_id": "5",
+        "osm_type": "node",
+        "category": "cafe",
+        "name": "스타벅스 강남",
+    }
+    assert feature["geometry"]["coordinates"] == [127.05, 37.50]
+
 
 def test_conflicting_nodes_are_not_silently_reconciled():
-    with pytest.raises(ValueError,match='Conflicting'):m.pois([xml(N1),xml(N1.replace('127.04','127.05'))])
+    with pytest.raises(ValueError, match="Conflicting node"):
+        m.pois([xml(NODE_CAFE), xml(NODE_CAFE.replace("127.04", "127.05"))])
+
 
 def test_border_ways_and_reverse_edges_are_deduplicated_without_changing_lengths():
-    p=xml('<node id="1" lon="127.04" lat="37.49"/><node id="2" lon="127.041" lat="37.49"/><way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="footway"/></way>')
-    result=m.graph([p,p]);assert len(result['nodes'])==2;assert len(result['edges'])==1;assert 80<result['edges'][0][2]<100
-    with pytest.raises(ValueError,match='Incomplete'):m.graph([xml('<node id="1" lon="127.04" lat="37.49"/><way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="footway"/></way>')])
+    result = m.graph([xml(WAY_FOOTWAY), xml(WAY_FOOTWAY)])
+    assert len(result["nodes"]) == 2
+    assert len(result["edges"]) == 1
+    # 0.001° 경도 차 @ 위도 37.49 ≈ 88m
+    assert 80 < result["edges"][0][2] < 100
+
+
+def test_unknown_highway_types_are_not_walk_edges():
+    payload = xml(
+        '<node id="1" lon="127.04" lat="37.49"/><node id="2" lon="127.041" lat="37.49"/>'
+        '<way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="motorway"/></way>'
+    )
+    assert m.graph([payload])["edges"] == []
+
+
+def test_incomplete_way_names_the_offending_way():
+    payload = xml(
+        '<node id="1" lon="127.04" lat="37.49"/>'
+        '<way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="footway"/></way>'
+    )
+    with pytest.raises(ValueError, match="way 7"):
+        m.graph([payload])
+
+
+def test_zero_length_edges_are_dropped():
+    payload = xml(
+        '<node id="1" lon="127.04" lat="37.49"/><node id="2" lon="127.04" lat="37.49"/>'
+        '<way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="footway"/></way>'
+    )
+    assert m.graph([payload])["edges"] == []
+
+
+def test_build_query_covers_every_selector_and_the_requested_box():
+    query = m.build_query("37.5,127.0,37.6,127.1")
+    for fragment in (
+        "amenity~",
+        "leisure~",
+        "railway~",
+        "highway=bus_stop",
+        "public_transport=platform",
+        "shop",
+        "out meta",
+    ):
+        assert fragment in query
+    assert "node(37.5,127.0,37.6,127.1)" in query
+    assert "way(37.5,127.0,37.6,127.1)" in query
+
+
+# ----------------------------------------------------------------------
+# 3. 장애조치 · 재시도
+# ----------------------------------------------------------------------
+def test_first_endpoint_success_records_receipt_hash():
+    transport = Recorder(ok_xml())
+    outcome = m.fetch_overpass(
+        "37.5,127.0,37.6,127.1", endpoints=("https://a",), transport=transport
+    )
+
+    assert outcome.body.startswith(b"<osm")
+    assert outcome.receipt["endpoint"] == "https://a"
+    assert outcome.receipt["attempt"] == 1
+    assert len(outcome.receipt["sha256"]) == 64
+
+
+def test_connection_refusal_fails_over_to_next_mirror():
+    """2026-12-02 실패 형태: 첫 엔드포인트 연결 거부 → 두 번째 미러가 응답."""
+    transport = Recorder(
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")), ok_xml()
+    )
+    sleep = SleepRecorder()
+
+    outcome = m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://down.test", "https://up.test"),
+        policy=m.RetryPolicy(max_attempts=4, base_delay=1.0, jitter=0.0),
+        transport=transport,
+        sleep=sleep,
+    )
+
+    assert outcome.receipt["endpoint"] == "https://up.test"
+    assert [a["outcome"] for a in outcome.receipt["attempts"]] == ["connection-error", "ok"]
+    assert sleep.delays == [1.0]
+
+
+def test_curl_style_timeout_is_retryable():
+    transport = Recorder(TimeoutError("timed out"), ok_xml())
+    outcome = m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://a", "https://b"),
+        policy=m.RetryPolicy(max_attempts=2, base_delay=0.0, jitter=0.0),
+        transport=transport,
+        sleep=lambda _: None,
+    )
+    assert outcome.receipt["attempt"] == 2
+
+
+def test_html_error_page_with_200_fails_over_to_next_mirror():
+    """미러가 200 + HTML 오류 페이지(예: OSM3S runtime error)를 돌려주는 경우.
+
+    2026-12-06 로컬 검증에서 overpass.kumi.systems·overpass.private.coffee가
+    `200`과 함께 `OSM3S Response ... runtime error: open64` HTML을 반환했다.
+    본문 검증이 fetch 단계에 있어야 다음 미러로 넘어간다.
+    """
+    html_body = (
+        b'<?xml version="1.0"?>\n<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">'
+        b"<body><p>Error: runtime error: open64: 2 No such file or directory</p></body></html>"
+    )
+    transport = Recorder(response(200, html_body), ok_xml())
+
+    outcome = m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://broken.test", "https://good.test"),
+        policy=m.RetryPolicy(max_attempts=3, base_delay=0.0, jitter=0.0),
+        transport=transport,
+        sleep=lambda _: None,
+    )
+
+    assert outcome.receipt["endpoint"] == "https://good.test"
+    assert [a["outcome"] for a in outcome.receipt["attempts"]] == ["invalid-payload", "ok"]
+    assert outcome.root.tag == "osm"
+
+
+def test_rate_limit_honours_retry_after_header():
+    transport = Recorder(response(429, b"slow down", **{"retry-after": "30"}), ok_xml())
+    sleep = SleepRecorder()
+
+    m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://a",),
+        policy=m.RetryPolicy(max_attempts=2, base_delay=1.0, jitter=0.0),
+        transport=transport,
+        sleep=sleep,
+    )
+
+    assert sleep.delays == [30.0]
+
+
+def test_retry_after_is_capped_by_max_delay():
+    transport = Recorder(response(503, b"", **{"retry-after": "900"}), ok_xml())
+    sleep = SleepRecorder()
+
+    m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://a",),
+        policy=m.RetryPolicy(max_attempts=2, base_delay=1.0, max_delay=60.0),
+        transport=transport,
+        sleep=sleep,
+    )
+
+    assert sleep.delays == [60.0]
+
+
+def test_empty_200_body_is_retried_not_fatal():
+    transport = Recorder(response(200, b""), ok_xml())
+    outcome = m.fetch_overpass(
+        "37.5,127.0,37.6,127.1",
+        endpoints=("https://a",),
+        policy=m.RetryPolicy(max_attempts=2, base_delay=0.0, jitter=0.0),
+        transport=transport,
+        sleep=lambda _: None,
+    )
+    assert outcome.receipt["attempts"][0]["outcome"] == "empty-body"
+
+
+def test_bad_query_fails_fast_instead_of_retrying_every_mirror():
+    transport = Recorder(response(400, b"parse error"))
+    sleep = SleepRecorder()
+
+    with pytest.raises(m.OverpassQueryRejected, match="HTTP 400"):
+        m.fetch_overpass(
+            "37.5,127.0,37.6,127.1",
+            endpoints=("https://a", "https://b", "https://c"),
+            policy=m.RetryPolicy(max_attempts=6),
+            transport=transport,
+            sleep=sleep,
+        )
+
+    assert len(transport.calls) == 1
+    assert sleep.delays == []
+
+
+def test_exhausted_attempts_raise_with_attempt_count():
+    transport = Recorder(*[response(504, b"gateway timeout")] * 3)
+
+    with pytest.raises(m.OverpassUnavailable, match="3 Overpass attempts"):
+        m.fetch_overpass(
+            "37.5,127.0,37.6,127.1",
+            endpoints=("https://a", "https://b"),
+            policy=m.RetryPolicy(max_attempts=3, base_delay=0.0, jitter=0.0),
+            transport=transport,
+            sleep=lambda _: None,
+        )
+
+
+def test_attempts_rotate_across_all_mirrors():
+    transport = Recorder(*([response(502, b"")] * 4))
+    with pytest.raises(m.OverpassUnavailable):
+        m.fetch_overpass(
+            "37.5,127.0,37.6,127.1",
+            endpoints=("https://a", "https://b"),
+            policy=m.RetryPolicy(max_attempts=4, base_delay=0.0, jitter=0.0),
+            transport=transport,
+            sleep=lambda _: None,
+        )
+    assert [call[0] for call in transport.calls] == [
+        "https://a",
+        "https://b",
+        "https://a",
+        "https://b",
+    ]
+
+
+def test_retry_policy_rejects_impossible_settings():
+    with pytest.raises(ValueError):
+        m.RetryPolicy(max_attempts=0)
+    with pytest.raises(ValueError):
+        m.RetryPolicy(jitter=1.0)
+    assert m.RetryPolicy(base_delay=0, jitter=0).delay_for(5) == 0.0
+
+
+# ----------------------------------------------------------------------
+# 4. 응답 검증 · 원자적 발행
+# ----------------------------------------------------------------------
+def test_missing_osm_base_is_rejected():
+    with pytest.raises(ValueError, match="timestamp"):
+        m.validate_osm_payload(b"<osm><node id='1'/><way id='2'/></osm>")
+
+
+def test_server_remark_is_rejected():
+    body = b'<osm><meta osm_base="x"/><remark>runtime error: Query timed out</remark><node id="1"/><way id="2"/></osm>'
+    with pytest.raises(ValueError, match="remark"):
+        m.validate_osm_payload(body)
+
+
+def test_non_osm_root_and_broken_xml_are_rejected():
+    with pytest.raises(ValueError, match="root element"):
+        m.validate_osm_payload(b"<html></html>")
+    with pytest.raises(ValueError, match="unparseable"):
+        m.validate_osm_payload(b"<osm><meta")
+
+
+def test_snapshot_without_edges_is_not_published():
+    with pytest.raises(ValueError, match="no road edges"):
+        m._validate_snapshot(
+            {"features": [{"geometry": {"coordinates": [1.0, 2.0]}}]}, {"nodes": {}, "edges": []}
+        )
+
+
+def test_request_map_writes_payload_and_receipt():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        root, receipt = m.request_map(
+            "37.5,127.0,37.6,127.1",
+            folder,
+            endpoints=("https://a",),
+            transport=Recorder(ok_xml()),
+        )
+        assert root.tag == "osm"
+        assert receipt["osmBaseTimestamp"] == "2026-12-01T00:00:00Z"
+        assert (folder / "37.5_127.0_37.6_127.1.osm.xml").exists()
+        saved = json.loads((folder / "37.5_127.0_37.6_127.1.receipt.json").read_text())
+        assert saved["endpoint"] == "https://a"
+
+
+def test_request_map_failure_writes_failure_record_and_raises():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        with pytest.raises(m.OverpassUnavailable):
+            m.request_map(
+                "37.5,127.0,37.6,127.1",
+                folder,
+                endpoints=("https://a",),
+                policy=m.RetryPolicy(max_attempts=1),
+                transport=Recorder(urllib.error.URLError("refused")),
+            )
+        record = json.loads((folder / "37.5_127.0_37.6_127.1.failure.json").read_text())
+        assert "refused" in record["error"]
+        assert not (folder / "37.5_127.0_37.6_127.1.osm.xml").exists()
+
 
 def test_failed_partial_collection_leaves_previous_published_inputs_untouched():
     with TemporaryDirectory() as tmp:
-        folder=Path(tmp);old=folder/'metadata.json';old.write_text(json.dumps({'fetchedAt':'2026-08-27'}));before=old.read_bytes()
+        folder = Path(tmp)
+        old = folder / "metadata.json"
+        old.write_text(json.dumps({"fetchedAt": "2026-08-27"}))
+        before = old.read_bytes()
+
         with (
-            patch.object(m,'OUT',folder),
-            patch.object(m,'request_map',side_effect=[(xml(N1),{}),RuntimeError('source failed')]),
-            patch('sys.argv',['fetch_osm_data.py','--raw-dir',str(folder/'raw')]),
-            pytest.raises(RuntimeError,match='source failed'),
+            patch.object(m, "OUT", folder),
+            patch.object(
+                m,
+                "request_map",
+                side_effect=[
+                    (valid_xml(NODE_CAFE + WAY_FOOTWAY), RECEIPT),
+                    m.OverpassUnavailable("source failed"),
+                ],
+            ),
+            patch("sys.argv", ["fetch_osm_data.py", "--raw-dir", str(folder / "raw")]),
         ):
-            m.main()
-        assert old.read_bytes()==before;assert not (folder/'gangnam_pois.geojson').exists()
+            assert m.main() == 1
+
+        assert old.read_bytes() == before
+        assert not (folder / "gangnam_pois.geojson").exists()
+
+
+def test_successful_run_publishes_three_files_and_metadata():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        payload = valid_xml(NODE_CAFE + WAY_FOOTWAY)
+        with (
+            patch.object(m, "OUT", folder),
+            patch.object(m, "request_map", return_value=(payload, RECEIPT)),
+            patch("sys.argv", ["fetch_osm_data.py", "--raw-dir", str(folder / "raw")]),
+        ):
+            assert m.main() == 0
+
+        meta = json.loads((folder / "metadata.json").read_text())
+        assert meta["poiCount"] == 1
+        assert meta["edgeCount"] == 1
+        # 4개 bbox 각각의 영수증이 남는다 (여기서는 같은 대역 응답을 재사용)
+        assert len(meta["sourceResponses"]) == len(m.ROAD_BBOXES)
+        assert meta["sourceResponses"][0] == RECEIPT
+        pois_doc = json.loads((folder / "gangnam_pois.geojson").read_text())
+        assert pois_doc["type"] == "FeatureCollection"
+        graph_doc = json.loads((folder / "gangnam_walk_graph.json").read_text())
+        assert len(graph_doc["edges"]) == 1
+
+
+def test_endpoint_list_can_be_overridden_from_cli():
+    args = m.parse_args(["--endpoints", "https://x,https://y", "--attempts", "3"])
+    assert m._split_endpoints(args.endpoints) == ("https://x", "https://y")
+    assert m._split_endpoints(None) == m.DEFAULT_ENDPOINTS
+    assert args.attempts == 3

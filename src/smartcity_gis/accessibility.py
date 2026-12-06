@@ -342,7 +342,8 @@ class AccessibilityAnalyzer:
         """`auto`를 실제 방식('straight'/'network')으로 확정한다."""
         if distance_method not in ("auto", "straight", "network"):
             raise ValueError(
-                f"distance_method는 'auto'|'straight'|'network' 중 하나여야 합니다: {distance_method!r}"
+                "distance_method는 'auto'|'straight'|'network' 중 하나여야 합니다: "
+                f"{distance_method!r}"
             )
         if distance_method == "auto":
             return "network" if self.network is not None else "straight"

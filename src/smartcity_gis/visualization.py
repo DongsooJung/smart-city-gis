@@ -51,7 +51,11 @@ def folium_choropleth(
 
     g = gdf.to_crs(WGS84) if gdf.crs and gdf.crs.to_epsg() != WGS84 else gdf
     if center is None:
-        c = g.geometry.union_all().centroid if hasattr(g.geometry, "union_all") else g.geometry.unary_union.centroid
+        c = (
+            g.geometry.union_all().centroid
+            if hasattr(g.geometry, "union_all")
+            else g.geometry.unary_union.centroid
+        )
         center = (c.y, c.x)
 
     m = folium.Map(location=center, zoom_start=zoom, tiles="CartoDB positron")

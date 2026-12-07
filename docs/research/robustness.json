@@ -1,5 +1,5 @@
 {
-  "source_fetched_at": "2026-12-07T13:48:22.186884+00:00",
+  "source_fetched_at": "2026-12-07T14:21:40.563228+00:00",
   "seed": 20261207,
   "baseline": {
     "cell_m": 250,
@@ -108,13 +108,13 @@
     "context_buffer_m": 1600,
     "context_pois": 8625,
     "baseline": "previous_collector",
-    "cells": 1484,
+    "cells": 1485,
     "mean_bias": -0.89,
     "by_distance": [
       {
         "distance_to_edge_m": "0-200",
-        "cells": 265,
-        "mean_reference": 40.53,
+        "cells": 266,
+        "mean_reference": 40.52,
         "mean_bias": -4.1,
         "worst_bias": -48.43
       },

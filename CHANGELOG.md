@@ -11,6 +11,10 @@
   Metadata records `collectionBbox`, `contextBufferM` and `studyPoiCount`
   (`methodVersion` `osm-node-ids-buffered-v4`). Snapshots without the flag are read as
   before, and their scores are unchanged.
+- A tile that every mirror times out on is quartered and retried (up to twice,
+  1/16 of the area) instead of aborting the refresh; the first buffered run failed on
+  `504 Gateway Time-out` for the dense Apgujeong/Cheongdam tile. The Overpass query
+  budget is raised from 60 s to 180 s and the client timeout default to 210 s.
 - `scripts/robustness_analysis.py` reports `context_buffer`: the study-grid score with
   the buffer minus the score with inputs cut at the study boundary, by distance to the
   edge. It is `null` until a buffered snapshot is collected.

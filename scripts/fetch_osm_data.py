@@ -28,6 +28,7 @@ parsing, retry and failover rules can be unit-tested without the network.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -115,6 +116,22 @@ def tile_bbox(bbox: str, max_deg: tuple[float, float] = MAX_TILE_DEG) -> list[st
         for j in range(cols)
     ]
 
+
+def split_bbox(bbox: str) -> list[str]:
+    """Quarter ``bbox`` (2x2) for a retry after the whole tile kept timing out."""
+    south, west, north, east = _parse_bbox(bbox)
+    return tile_bbox(bbox, ((north - south) / 2, (east - west) / 2))
+
+
+#: Server-side Overpass time budget in seconds. The client timeout (``--timeout``)
+#: must stay above it, or the client hangs up on a query the server would finish.
+QUERY_TIMEOUT_S = 180
+
+#: How many times a tile that keeps timing out may be quartered (2 -> 1/16 area).
+MAX_SPLIT_DEPTH = 2
+
+#: Attempts spent on a tile before quartering it; the last level gets the full policy.
+ATTEMPTS_BEFORE_SPLIT = 3
 
 COLLECTION_BBOX = expand_bbox(BBOX, CONTEXT_BUFFER_M)
 ROAD_BBOXES = tile_bbox(COLLECTION_BBOX)
@@ -274,7 +291,7 @@ def build_query(bbox: str) -> str:
     railway = "^(station|subway_entrance)$"
     highway = "|".join(sorted(WALK_HIGHWAYS))
     return (
-        f"[out:xml][timeout:60];("
+        f"[out:xml][timeout:{QUERY_TIMEOUT_S}];("
         f'node({bbox})[amenity~"{amenity}"];'
         f'node({bbox})[leisure~"{leisure}"];'
         f'node({bbox})[railway~"{railway}"];'
@@ -478,6 +495,46 @@ def request_map(
         json.dumps(outcome.receipt, indent=2) + "\n", encoding="utf8"
     )
     return root, outcome.receipt
+
+
+def fetch_tiles(
+    bboxes: Sequence[str],
+    fetch: Callable[[str, int], tuple[ET.Element, dict]],
+    *,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    max_depth: int = MAX_SPLIT_DEPTH,
+    attempts_before_split: int = ATTEMPTS_BEFORE_SPLIT,
+) -> list[tuple[ET.Element, dict]]:
+    """Fetch every tile, quartering any tile the mirrors keep timing out on.
+
+    2026-12-07: the buffered collection failed because one dense tile
+    (Apgujeong/Cheongdam) returned ``504 Gateway Time-out`` from every mirror,
+    and the all-or-nothing rule then threw away the fifteen tiles that worked.
+    A heavy tile is a property of the query, not of the mirror, so retrying the
+    same box elsewhere rarely helps; a smaller box usually does.
+
+    Only :class:`OverpassUnavailable` triggers a split. A rejected query or an
+    invalid payload would fail the same way at any size, so those still abort.
+    Children share their parent's edges exactly, and ``pois``/``graph``
+    deduplicate seam nodes on OSM IDs.
+    """
+    results: list[tuple[ET.Element, dict]] = []
+
+    def visit(bbox: str, depth: int) -> None:
+        last_level = depth >= max_depth
+        attempts = max_attempts if last_level else min(attempts_before_split, max_attempts)
+        try:
+            results.append(fetch(bbox, attempts))
+        except OverpassUnavailable as exc:
+            if last_level:
+                raise
+            print(f"Tile {bbox} unavailable ({exc}); splitting into 4", file=sys.stderr)
+            for child in split_bbox(bbox):
+                visit(child, depth + 1)
+
+    for bbox in bboxes:
+        visit(bbox, 0)
+    return results
 
 
 def _write_failure(raw_dir: Path, bbox: str, message: str) -> None:
@@ -742,7 +799,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "(default: $OVERPASS_ENDPOINTS, else the built-in list)",
     )
     parser.add_argument("--attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument("--timeout", type=float, default=QUERY_TIMEOUT_S + 30.0)
     return parser.parse_args(argv)
 
 
@@ -751,16 +808,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     endpoints = _split_endpoints(args.endpoints)
     policy = RetryPolicy(max_attempts=args.attempts)
     try:
-        fetched = [
-            request_map(
+        fetched = fetch_tiles(
+            ROAD_BBOXES,
+            lambda bbox, attempts: request_map(
                 bbox,
                 args.raw_dir,
                 endpoints=endpoints,
-                policy=policy,
+                policy=dataclasses.replace(policy, max_attempts=attempts),
                 timeout=args.timeout,
-            )
-            for bbox in ROAD_BBOXES
-        ]
+            ),
+            max_attempts=policy.max_attempts,
+        )
         payloads, receipts = zip(*fetched, strict=True)
         poi_data = pois(payloads)
         road_data = graph(payloads)

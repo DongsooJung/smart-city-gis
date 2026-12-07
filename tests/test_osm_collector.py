@@ -449,10 +449,9 @@ def test_failed_partial_collection_leaves_previous_published_inputs_untouched():
             patch.object(
                 m,
                 "request_map",
-                side_effect=[
-                    (valid_xml(NODE_CAFE + WAY_FOOTWAY), RECEIPT),
-                    m.OverpassUnavailable("source failed"),
-                ],
+                # 첫 타일만 성공하고, 둘째 타일은 분할한 조각까지 모두 실패한다
+                side_effect=[(valid_xml(NODE_CAFE + WAY_FOOTWAY), RECEIPT)]
+                + [m.OverpassUnavailable("source failed")] * 50,
             ),
             patch("sys.argv", ["fetch_osm_data.py", "--raw-dir", str(folder / "raw")]),
         ):
@@ -556,3 +555,61 @@ def test_buffer_pois_are_kept_but_flagged_outside_the_study_area():
     result = m.pois([xml(inside + buffer + beyond + on_edge)])
     flags = {f["properties"]["osm_id"]: f["properties"]["in_study_area"] for f in result["features"]}
     assert flags == {"1": True, "2": False, "4": True}
+
+
+# ----------------------------------------------------------------------
+# 6. 무거운 타일 분할 재시도 (2026-12-07 504 Gateway Time-out 대응)
+# ----------------------------------------------------------------------
+def _fake_fetch(heavy: set[str]):
+    calls: list[tuple[str, int]] = []
+
+    def fetch(bbox, attempts):
+        calls.append((bbox, attempts))
+        if bbox in heavy:
+            raise m.OverpassUnavailable("HTTPError: Gateway Time-out")
+        return valid_xml(NODE_CAFE), {"bbox": bbox}
+
+    return fetch, calls
+
+
+def test_split_bbox_quarters_and_keeps_outer_edges():
+    parent = "37.517,127.050,37.535,127.075"
+    children = m.split_bbox(parent)
+    assert len(children) == 4
+    boxes = [_box(c) for c in children]
+    assert min(b[0] for b in boxes) == 37.517 and max(b[2] for b in boxes) == 37.535
+    assert min(b[1] for b in boxes) == 127.050 and max(b[3] for b in boxes) == 127.075
+
+
+def test_heavy_tile_is_quartered_instead_of_aborting_the_whole_refresh():
+    heavy = "37.517,127.050,37.535,127.075"
+    fetch, calls = _fake_fetch({heavy})
+    results = m.fetch_tiles(["37.465,127.001,37.483,127.026", heavy], fetch, max_attempts=8)
+    fetched = [receipt["bbox"] for _, receipt in results]
+    assert fetched[0] == "37.465,127.001,37.483,127.026"
+    assert sorted(fetched[1:]) == sorted(m.split_bbox(heavy))
+    # 분할 전에는 짧게(3회) 시도해 시간을 아낀다
+    assert calls[1] == (heavy, m.ATTEMPTS_BEFORE_SPLIT)
+
+
+def test_last_split_level_gets_full_attempts_and_then_aborts():
+    root = "37.517,127.050,37.535,127.075"
+    level1 = m.split_bbox(root)
+    level2 = m.split_bbox(level1[0])
+    fetch, calls = _fake_fetch({root, level1[0], *level2})
+    with pytest.raises(m.OverpassUnavailable):
+        m.fetch_tiles([root], fetch, max_attempts=8, max_depth=2)
+    assert (level2[0], 8) in calls
+
+
+def test_rejected_query_is_not_split():
+    def fetch(bbox, attempts):
+        raise m.OverpassQueryRejected("400 bad query")
+
+    with pytest.raises(m.OverpassQueryRejected):
+        m.fetch_tiles(["37.5,127.0,37.51,127.01"], fetch)
+
+
+def test_client_timeout_outlasts_the_server_query_budget():
+    assert f"[timeout:{m.QUERY_TIMEOUT_S}]" in m.build_query("37.5,127.0,37.6,127.1")
+    assert m.parse_args([]).timeout > m.QUERY_TIMEOUT_S

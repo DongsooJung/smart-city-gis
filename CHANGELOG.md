@@ -11,6 +11,14 @@
   Metadata records `collectionBbox`, `contextBufferM` and `studyPoiCount`
   (`methodVersion` `osm-node-ids-buffered-v4`). Snapshots without the flag are read as
   before, and their scores are unchanged.
+- **Collection source.** `fetch_osm_data.py --source geofabrik` (now the default and
+  what the monthly workflow runs) downloads Geofabrik's daily South Korea extract,
+  verifies its published MD5, records its SHA-256 and replication timestamp, and cuts
+  the collection rectangle with `osmium extract --strategy complete_ways` plus
+  `osmium tags-filter`. The result is shaped like an Overpass payload, so POI and graph
+  rules are unchanged. The scheduled Overpass refresh had failed every month from
+  2026-09 to 2026-12, and two buffered attempts on 2026-12-07 failed on 504 and HTML
+  error pages even for 400 m tiles. `--source overpass` remains available.
 - A tile that every mirror times out on is quartered and retried (up to twice,
   1/16 of the area) instead of aborting the refresh; the first buffered run failed on
   `504 Gateway Time-out` for the dense Apgujeong/Cheongdam tile. The Overpass query

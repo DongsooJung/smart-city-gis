@@ -35,6 +35,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -537,6 +538,123 @@ def fetch_tiles(
     return results
 
 
+# ----------------------------------------------------------------------
+# Geofabrik extract (default source)
+# ----------------------------------------------------------------------
+#: Daily South Korea extract of the same OSM planet that Overpass serves.
+#: One static download is not rate-limited the way Overpass is: the monthly
+#: Overpass refresh failed every month from 2026-09 to 2026-12 on GitHub
+#: runners, and two buffered attempts on 2026-12-07 died on 504/HTML error
+#: pages even for 400 m tiles.
+GEOFABRIK_URL = "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf"
+
+#: osmium tags-filter expressions equivalent to ``build_query``. Category and
+#: highway-type rules are applied afterwards by ``pois``/``graph``, exactly as
+#: for an Overpass payload.
+PBF_FILTERS = (
+    "n/amenity",
+    "n/leisure",
+    "n/railway",
+    "n/highway=bus_stop",
+    "n/public_transport=platform",
+    "n/shop",
+    "w/highway",
+)
+
+
+def _sha256_and_size(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def download_extract(url: str, dest: Path, *, timeout: float = 120.0) -> dict:
+    """Download ``url`` to ``dest`` and check it against Geofabrik's ``.md5``."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    started = datetime.now(UTC).isoformat()
+    headers = {"User-Agent": USER_AGENT}
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as r, dest.open("wb") as out:
+        for chunk in iter(lambda: r.read(1 << 20), b""):
+            out.write(chunk)
+    with urllib.request.urlopen(
+        urllib.request.Request(url + ".md5", headers=headers), timeout=timeout
+    ) as r:
+        expected_md5 = r.read().decode().split()[0]
+    md5 = hashlib.md5(usedforsecurity=False)
+    with dest.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            md5.update(chunk)
+    if md5.hexdigest() != expected_md5:
+        raise ValueError(f"Extract checksum mismatch for {url}")
+    sha256, size = _sha256_and_size(dest)
+    return {
+        "endpoint": url,
+        "url": url,
+        "method": "GET",
+        "startedAt": started,
+        "receivedAt": datetime.now(UTC).isoformat(),
+        "bytes": size,
+        "sha256": sha256,
+        "md5Verified": True,
+    }
+
+
+def _osmium(*args: str) -> str:
+    return subprocess.run(
+        ["osmium", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def extract_from_pbf(pbf: Path, bbox: str, work_dir: Path) -> tuple[ET.Element, dict]:
+    """Cut ``bbox`` out of an OSM extract and return an Overpass-shaped payload.
+
+    ``osmium extract --strategy complete_ways`` keeps every node of a way that
+    crosses the box, matching Overpass's ``(._;>;)`` recursion. The extract's
+    replication timestamp becomes ``<meta osm_base>`` so the payload passes the
+    same validation and provenance rules as an Overpass response.
+    """
+    south, west, north, east = _parse_bbox(bbox)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    clipped = work_dir / "collection.osm.pbf"
+    filtered = work_dir / "collection.osm"
+    _osmium(
+        "extract", "--bbox", f"{west},{south},{east},{north}",
+        "--strategy", "complete_ways", "--overwrite", "-o", str(clipped), str(pbf),
+    )
+    _osmium("tags-filter", "--overwrite", "-o", str(filtered), str(clipped), *PBF_FILTERS)
+    timestamp = _osmium("fileinfo", "-g", "header.option.osmosis_replication_timestamp", str(pbf))
+    if not timestamp:
+        raise ValueError(f"Extract has no replication timestamp: {pbf}")
+
+    root = ET.parse(filtered).getroot()
+    meta = ET.Element("meta", {"osm_base": timestamp})
+    root.insert(0, meta)
+    validate_osm_payload(ET.tostring(root))
+    version = _osmium("--version").splitlines()[0]
+    return root, {"bbox": bbox, "osmBaseTimestamp": timestamp, "osmium": version}
+
+
+def collect_from_geofabrik(raw_dir: Path, url: str = GEOFABRIK_URL) -> tuple[list, list]:
+    """Download the extract once and cut the collection rectangle from it."""
+    pbf = raw_dir / Path(urllib.parse.urlparse(url).path).name
+    try:
+        receipt = download_extract(url, pbf)
+        root, extract_receipt = extract_from_pbf(pbf, COLLECTION_BBOX, raw_dir)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        _write_failure(raw_dir, COLLECTION_BBOX, str(exc))
+        raise ValueError(f"Geofabrik extract failed: {exc}") from exc
+    receipt = {**receipt, **extract_receipt}
+    (raw_dir / "geofabrik.receipt.json").write_text(
+        json.dumps(receipt, indent=2) + "\n", encoding="utf8"
+    )
+    return [root], [receipt]
+
+
 def _write_failure(raw_dir: Path, bbox: str, message: str) -> None:
     failure = {
         "bbox": bbox,
@@ -698,10 +816,12 @@ def _finite(value: float) -> bool:
     return math.isfinite(value)
 
 
-def build_snapshot(poi_data: dict, road_data: dict, receipts: Sequence[dict]) -> dict:
+def build_snapshot(
+    poi_data: dict, road_data: dict, receipts: Sequence[dict], source: str = "overpass"
+) -> dict:
     """Assemble the metadata document that accompanies the published snapshot."""
     return {
-        "sourceMode": "overpass-osm",
+        "sourceMode": f"{source}-osm",
         "source": "OpenStreetMap contributors (ODbL)",
         "fetchedAt": max(r["receivedAt"] for r in receipts),
         "bbox": BBOX,
@@ -798,9 +918,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="comma-separated Overpass mirrors in preference order "
         "(default: $OVERPASS_ENDPOINTS, else the built-in list)",
     )
+    parser.add_argument(
+        "--source",
+        choices=("geofabrik", "overpass"),
+        default="geofabrik",
+        help="geofabrik: one daily regional extract cut with osmium (default); "
+        "overpass: tiled Overpass API queries with mirror failover",
+    )
+    parser.add_argument("--extract-url", default=GEOFABRIK_URL)
     parser.add_argument("--attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     parser.add_argument("--timeout", type=float, default=QUERY_TIMEOUT_S + 30.0)
     return parser.parse_args(argv)
+
+
+def _collect_from_overpass(args, endpoints, policy) -> tuple[list, list]:
+    fetched = fetch_tiles(
+        ROAD_BBOXES,
+        lambda bbox, attempts: request_map(
+            bbox,
+            args.raw_dir,
+            endpoints=endpoints,
+            policy=dataclasses.replace(policy, max_attempts=attempts),
+            timeout=args.timeout,
+        ),
+        max_attempts=policy.max_attempts,
+    )
+    payloads, receipts = zip(*fetched, strict=True)
+    return list(payloads), list(receipts)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -808,18 +952,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     endpoints = _split_endpoints(args.endpoints)
     policy = RetryPolicy(max_attempts=args.attempts)
     try:
-        fetched = fetch_tiles(
-            ROAD_BBOXES,
-            lambda bbox, attempts: request_map(
-                bbox,
-                args.raw_dir,
-                endpoints=endpoints,
-                policy=dataclasses.replace(policy, max_attempts=attempts),
-                timeout=args.timeout,
-            ),
-            max_attempts=policy.max_attempts,
-        )
-        payloads, receipts = zip(*fetched, strict=True)
+        if args.source == "geofabrik":
+            payloads, receipts = collect_from_geofabrik(args.raw_dir, args.extract_url)
+        else:
+            payloads, receipts = _collect_from_overpass(args, endpoints, policy)
         poi_data = pois(payloads)
         road_data = graph(payloads)
         _validate_snapshot(poi_data, road_data)
@@ -827,7 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"OSM refresh aborted; existing snapshot retained. {exc}", file=sys.stderr)
         return 1
 
-    meta = build_snapshot(poi_data, road_data, receipts)
+    meta = build_snapshot(poi_data, road_data, receipts, args.source)
     publish({"pois": poi_data, "graph": road_data, "meta": meta})
     print(
         json.dumps(

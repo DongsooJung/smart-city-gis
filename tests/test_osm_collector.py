@@ -10,9 +10,13 @@
 4. **원자적 발행** — 어느 단계에서 실패해도 직전에 공개된 스냅샷은 그대로 남는다.
 """
 
+import hashlib
 import importlib.util
+import io
 import json
 import math
+import shutil
+import subprocess
 import sys
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -453,7 +457,7 @@ def test_failed_partial_collection_leaves_previous_published_inputs_untouched():
                 side_effect=[(valid_xml(NODE_CAFE + WAY_FOOTWAY), RECEIPT)]
                 + [m.OverpassUnavailable("source failed")] * 50,
             ),
-            patch("sys.argv", ["fetch_osm_data.py", "--raw-dir", str(folder / "raw")]),
+            patch("sys.argv", ["fetch_osm_data.py", "--source", "overpass", "--raw-dir", str(folder / "raw")]),
         ):
             assert m.main() == 1
 
@@ -468,7 +472,7 @@ def test_successful_run_publishes_three_files_and_metadata():
         with (
             patch.object(m, "OUT", folder),
             patch.object(m, "request_map", return_value=(payload, RECEIPT)),
-            patch("sys.argv", ["fetch_osm_data.py", "--raw-dir", str(folder / "raw")]),
+            patch("sys.argv", ["fetch_osm_data.py", "--source", "overpass", "--raw-dir", str(folder / "raw")]),
         ):
             assert m.main() == 0
 
@@ -613,3 +617,113 @@ def test_rejected_query_is_not_split():
 def test_client_timeout_outlasts_the_server_query_budget():
     assert f"[timeout:{m.QUERY_TIMEOUT_S}]" in m.build_query("37.5,127.0,37.6,127.1")
     assert m.parse_args([]).timeout > m.QUERY_TIMEOUT_S
+
+
+# ----------------------------------------------------------------------
+# 7. Geofabrik 추출본 경로 (osmium 필요)
+# ----------------------------------------------------------------------
+needs_osmium = pytest.mark.skipif(shutil.which("osmium") is None, reason="osmium-tool not installed")
+
+SYNTHETIC_OSM = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6" generator="test">
+  <node id="1" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.04"><tag k="amenity" v="cafe"/></node>
+  <node id="2" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.010"><tag k="shop" v="bakery"/></node>
+  <node id="3" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.30"><tag k="amenity" v="cafe"/></node>
+  <node id="4" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.040"><tag k="building" v="yes"/></node>
+  <node id="11" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.040"/>
+  <node id="12" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.041"/>
+  <node id="13" version="1" timestamp="2026-12-01T00:00:00Z" lat="37.49" lon="127.200"/>
+  <way id="17" version="1" timestamp="2026-12-01T00:00:00Z"><nd ref="11"/><nd ref="12"/><nd ref="13"/><tag k="highway" v="footway"/></way>
+</osm>
+"""
+
+
+def _synthetic_pbf(folder: Path) -> Path:
+    src = folder / "src.osm"
+    src.write_text(SYNTHETIC_OSM, encoding="utf8")
+    pbf = folder / "korea.osm.pbf"
+    subprocess.run(
+        ["osmium", "cat", str(src), "-o", str(pbf),
+         "--output-header=osmosis_replication_timestamp=2026-12-06T21:21:44Z"],
+        check=True,
+    )
+    return pbf
+
+
+@needs_osmium
+def test_pbf_extract_becomes_an_overpass_shaped_payload():
+    with TemporaryDirectory() as tmp:
+        pbf = _synthetic_pbf(Path(tmp))
+        root, receipt = m.extract_from_pbf(pbf, m.COLLECTION_BBOX, Path(tmp) / "work")
+
+    assert root.find("meta").get("osm_base") == "2026-12-06T21:21:44Z"
+    assert receipt["osmBaseTimestamp"] == "2026-12-06T21:21:44Z"
+    features = {f["properties"]["osm_id"]: f["properties"] for f in m.pois([root])["features"]}
+    # 연구 범위 카페 + 버퍼 빵집, 범위 밖 카페·태그 없는 건물은 제외
+    assert set(features) == {"1", "2"}
+    assert features["1"]["in_study_area"] and not features["2"]["in_study_area"]
+    # 경계를 넘는 도로는 노드를 모두 유지한다 (complete_ways)
+    road = m.graph([root])
+    assert len(road["edges"]) == 2
+
+
+@needs_osmium
+def test_geofabrik_run_publishes_with_checksum_verified_receipt():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        pbf = _synthetic_pbf(folder)
+        payload = pbf.read_bytes()
+        md5 = hashlib.md5(payload).hexdigest()
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            url = request.full_url
+            md5_line = f"{md5}  korea.osm.pbf".encode()
+            return FakeResponse(md5_line if url.endswith(".md5") else payload)
+
+        with (
+            patch.object(m, "OUT", folder / "out"),
+            patch.object(m.urllib.request, "urlopen", fake_urlopen),
+        ):
+            assert m.main(["--raw-dir", str(folder / "raw")]) == 0
+
+        meta = json.loads((folder / "out" / "metadata.json").read_text())
+        assert meta["sourceMode"] == "geofabrik-osm"
+        assert meta["poiCount"] == 2 and meta["studyPoiCount"] == 1
+        receipt = meta["sourceResponses"][0]
+        assert receipt["md5Verified"] and receipt["sha256"] == hashlib.sha256(payload).hexdigest()
+        assert receipt["osmBaseTimestamp"] == "2026-12-06T21:21:44Z"
+
+
+@needs_osmium
+def test_geofabrik_checksum_mismatch_keeps_previous_snapshot():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        payload = _synthetic_pbf(folder).read_bytes()
+
+        class Ctx(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with (
+            patch.object(m, "OUT", folder / "out"),
+            patch.object(
+                m.urllib.request,
+                "urlopen",
+                lambda req, timeout=None: Ctx(
+                    b"0" * 32 if req.full_url.endswith(".md5") else payload
+                ),
+            ),
+        ):
+            assert m.main(["--raw-dir", str(folder / "raw")]) == 1
+        assert not (folder / "out").exists()
+        assert list((folder / "raw").glob("*.failure.json"))

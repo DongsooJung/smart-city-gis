@@ -28,8 +28,13 @@ jobs:
       - name: Install dashboard dependencies
         run: pip install "numpy>=1.26" "networkx>=3.2" "geopandas>=0.14" "scipy>=1.11"
 
+      - name: Install osmium-tool
+        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
+
+      # Geofabrik's daily extract instead of Overpass: the Overpass refresh failed
+      # on every scheduled run from 2026-09 to 2026-12 on GitHub runners.
       - name: Fetch OpenStreetMap snapshot
-        run: python scripts/fetch_osm_data.py
+        run: python scripts/fetch_osm_data.py --source geofabrik
 
       - name: Build dashboard
         run: python scripts/build_dashboard.py

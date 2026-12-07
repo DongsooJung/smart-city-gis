@@ -34,6 +34,7 @@ pip install "smartcity-gis[stats]"     # + PySAL 공간통계
 | Gravity 접근성 모형 | `accessibility.py` | ✅ 구현 | ✅ |
 | Isochrone 등시선 (networkx) | `accessibility.py` | ✅ 구현 | ✅ |
 | 15분 도시 지수 (Moreno 2021) | `accessibility.py` | ✅ 구현 (직선거리 + 네트워크 거리) | ✅ |
+| 공간 추론 (Moran's I · LISA · FDR) | `spatial_stats.py` | ✅ 구현 | ✅ (PySAL 대조) |
 | 시각화 (PNG/Folium/GeoJSON export) | `visualization.py` | ✅ 구현 | — |
 | **인터랙티브 대시보드** | `docs/dashboard/` | ✅ 구현 (도로망 거리 기준) | — |
 | OSM POI·보행망 수집 | `fetch_osm_data.py` | ✅ 구현 | 스키마 검증 |
@@ -63,6 +64,15 @@ python scripts/build_dashboard.py      # 데이터 계산 + 대시보드 생성
 2. **2SFCA**: 2단계 유동 집수구역, 의료 형평성 분석 표준
 3. **15-Minute City**: 6대 생활 카테고리 15분 도보 도달 개수 (0–6)
 4. **Isochrone**: 도로망 그래프 travel-time ego-graph → 볼록껍질 등시선
+
+## 🔬 강건성 검증
+
+강남역 일대 실데이터로 결과가 분석 선택에 얼마나 좌우되는지 측정했다
+([전체 결과·한계](docs/research/robustness.md), 재현: `python scripts/robustness_analysis.py`).
+
+- 유의한 LISA 군집은 보정 전 131셀에서 FDR 보정 후 67셀로 줄어든다.
+- 감쇠함수를 바꿔도 셀 순위는 유지되지만(Spearman 0.977 이상) 평균 점수는 최대 12.8점 달라진다.
+- 범위를 잘라 본 실험에서 경계 200m 이내 셀은 평균 4.8점 과소평가됐다.
 
 ## 🧪 사례 연구 (방법론 데모)
 
@@ -94,6 +104,7 @@ smart-city-gis/
 │   ├── geometry.py                  # create_fishnet 격자 생성
 │   ├── walkability.py               # 보행성·다양성·밀도
 │   ├── accessibility.py             # 2SFCA·gravity·isochrone·15분도시
+│   ├── spatial_stats.py             # Moran's I·LISA·FDR
 │   ├── visualization.py             # PNG/Folium/GeoJSON export
 │   └── api_clients.py               # 공공 API 래퍼 (로드맵)
 ├── scripts/fetch_osm_data.py        # OSM 실데이터 수집

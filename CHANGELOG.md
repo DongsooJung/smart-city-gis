@@ -13,6 +13,11 @@
   instead of retrying every mirror.
 
 ### Added
+- `smartcity_gis.spatial_stats`: queen contiguity weights, global Moran's I with a
+  permutation test, and LISA clusters with conditional permutation and
+  Benjamini-Hochberg correction. Statistics are cross-checked against PySAL in tests.
+- `scripts/robustness_analysis.py` and `docs/research/robustness.md`: sensitivity of the
+  Gangnam walkability scores to grid size, decay function and study-area truncation.
 - `FetchReceipt` content per bounding box: endpoint, attempt number, per-attempt
   outcome (`ok` / `connection-error` / `http-error` / `empty-body` /
   `invalid-payload`), payload SHA-256 and `osm_base` timestamp.

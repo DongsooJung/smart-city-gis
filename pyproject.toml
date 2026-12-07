@@ -77,6 +77,9 @@ dev = [
     "jupyter>=1.0.0",
     "ipykernel>=6.27.0",
     "nbformat>=5.9.0",
+    # Reference implementation for tests/test_spatial_stats.py.
+    "libpysal>=4.8.0",
+    "esda>=2.5.0",
 ]
 
 [project.urls]

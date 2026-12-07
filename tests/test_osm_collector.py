@@ -12,6 +12,7 @@
 
 import importlib.util
 import json
+import math
 import sys
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -146,6 +147,7 @@ def test_poi_keeps_name_and_category():
         "osm_type": "node",
         "category": "cafe",
         "name": "스타벅스 강남",
+        "in_study_area": True,
     }
     assert feature["geometry"]["coordinates"] == [127.05, 37.50]
 
@@ -473,6 +475,9 @@ def test_successful_run_publishes_three_files_and_metadata():
 
         meta = json.loads((folder / "metadata.json").read_text())
         assert meta["poiCount"] == 1
+        assert meta["studyPoiCount"] == 1
+        assert meta["contextBufferM"] == m.CONTEXT_BUFFER_M
+        assert meta["collectionBbox"] == m.COLLECTION_BBOX
         assert meta["edgeCount"] == 1
         # 4개 bbox 각각의 영수증이 남는다 (여기서는 같은 대역 응답을 재사용)
         assert len(meta["sourceResponses"]) == len(m.ROAD_BBOXES)
@@ -488,3 +493,66 @@ def test_endpoint_list_can_be_overridden_from_cli():
     assert m._split_endpoints(args.endpoints) == ("https://x", "https://y")
     assert m._split_endpoints(None) == m.DEFAULT_ENDPOINTS
     assert args.attempts == 3
+
+
+# ----------------------------------------------------------------------
+# 5. 가장자리 효과 보정: 연구 범위 밖 버퍼 수집
+# ----------------------------------------------------------------------
+def _box(bbox):
+    return tuple(map(float, bbox.split(",")))
+
+
+def test_collection_bbox_covers_study_area_plus_full_buffer_on_every_side():
+    s, w, n, e = _box(m.BBOX)
+    cs, cw, cn, ce = _box(m.COLLECTION_BBOX)
+    buffer = m.CONTEXT_BUFFER_M
+    assert (s - cs) * m._M_PER_DEG_LAT >= buffer
+    assert (cn - n) * m._M_PER_DEG_LAT >= buffer
+    # 경도 1°는 북쪽 끝에서 가장 짧다: 그곳에서도 버퍼가 유지되어야 한다
+    m_per_lon = m._M_PER_DEG_LAT * math.cos(math.radians(cn))
+    assert (w - cw) * m_per_lon >= buffer
+    assert (ce - e) * m_per_lon >= buffer
+    # 과도하게 넓히지 않는다 (반올림 0.001° ≈ 110m 이내 여유)
+    assert (s - cs) * m._M_PER_DEG_LAT < buffer + 200
+
+
+def test_buffer_matches_the_farthest_distance_the_score_uses():
+    from smartcity_gis.walkability import DECAY_DISTANCES
+
+    assert max(DECAY_DISTANCES.values()) <= m.CONTEXT_BUFFER_M
+
+
+def test_tiles_partition_the_collection_bbox_without_gaps_or_oversize():
+    tiles = [_box(t) for t in m.ROAD_BBOXES]
+    cs, cw, cn, ce = _box(m.COLLECTION_BBOX)
+    assert min(t[0] for t in tiles) == cs and max(t[2] for t in tiles) == cn
+    assert min(t[1] for t in tiles) == cw and max(t[3] for t in tiles) == ce
+    for t in tiles:
+        assert t[2] - t[0] <= m.MAX_TILE_DEG[0] + 1e-9
+        assert t[3] - t[1] <= m.MAX_TILE_DEG[1] + 1e-9
+    # 인접 타일은 경계를 정확히 공유한다 (빈틈 없음)
+    lats = sorted({t[0] for t in tiles} | {t[2] for t in tiles})
+    lons = sorted({t[1] for t in tiles} | {t[3] for t in tiles})
+    assert len(tiles) == (len(lats) - 1) * (len(lons) - 1)
+
+
+def test_tile_bbox_keeps_an_already_small_box_whole():
+    assert m.tile_bbox("37.500,127.000,37.510,127.010") == ["37.500,127.000,37.510,127.010"]
+
+
+@pytest.mark.parametrize("bbox", ["37.5,127.0,37.5,127.1", "37.6,127.0,37.5,127.1"])
+def test_degenerate_bbox_is_rejected(bbox):
+    with pytest.raises(ValueError, match="Degenerate"):
+        m.expand_bbox(bbox, 100)
+
+
+def test_buffer_pois_are_kept_but_flagged_outside_the_study_area():
+    s, w, n, e = _box(m.BBOX)
+    cs, cw, cn, ce = _box(m.COLLECTION_BBOX)
+    inside = f'<node id="1" lon="{(w + e) / 2}" lat="{(s + n) / 2}"><tag k="amenity" v="cafe"/></node>'
+    buffer = f'<node id="2" lon="{(cw + w) / 2}" lat="{(s + n) / 2}"><tag k="shop" v="bakery"/></node>'
+    beyond = f'<node id="3" lon="{cw - 0.01}" lat="{(s + n) / 2}"><tag k="amenity" v="cafe"/></node>'
+    on_edge = f'<node id="4" lon="{e}" lat="{n}"><tag k="amenity" v="cafe"/></node>'
+    result = m.pois([xml(inside + buffer + beyond + on_edge)])
+    flags = {f["properties"]["osm_id"]: f["properties"]["in_study_area"] for f in result["features"]}
+    assert flags == {"1": True, "2": False, "4": True}

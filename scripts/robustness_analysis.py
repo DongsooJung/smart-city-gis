@@ -69,31 +69,26 @@ def aggregate_rank_agreement(fine: gpd.GeoDataFrame, coarse: gpd.GeoDataFrame) -
     return round(float(spearmanr(mean, coarse.loc[mean.index, "walkability_score"])[0]), 3)
 
 
-def edge_experiment(boundary, pois, graph) -> dict:
-    """범위를 REACH_M만큼 안쪽으로 자르면 점수가 얼마나 낮아지는가."""
-    outer = boundary.to_crs(METRIC_CRS).geometry.iloc[0]
-    inner = outer.buffer(-REACH_M, join_style="mitre")
-    inner_gdf = gpd.GeoDataFrame(geometry=[inner], crs=METRIC_CRS)
-    grid = create_fishnet(inner_gdf, cell_size=125)
-    grid = grid.loc[grid.geometry.centroid.within(inner)].reset_index(drop=True)
-
-    inside_pois = pois.loc[pois.to_crs(METRIC_CRS).within(inner).to_numpy()]
+def _clip_inputs(pois, graph, area):
+    """``area``(METRIC_CRS) 안의 시설과 도로 노드만 남긴 입력."""
+    inside_pois = pois.loc[pois.to_crs(METRIC_CRS).within(area).to_numpy()]
     ids = list(graph.nodes)
     nodes = gpd.GeoSeries(
         gpd.points_from_xy([graph.nodes[i]["x"] for i in ids], [graph.nodes[i]["y"] for i in ids]),
         crs=4326,
     ).to_crs(METRIC_CRS)
     inside_graph = nx.Graph(
-        graph.subgraph([i for i, ok in zip(ids, nodes.within(inner), strict=True) if ok])
+        graph.subgraph([i for i, ok in zip(ids, nodes.within(area), strict=True) if ok])
     )
+    return inside_pois, inside_graph
 
-    full = score(grid, pois, graph)
-    cut = score(grid, inside_pois, inside_graph)
+
+def _bias_by_depth(full, cut, edge) -> dict:
+    """잘린 입력 점수 - 전체 입력 점수를, 경계(edge)까지 거리 구간별로 요약."""
     common = full.index.intersection(cut.index)
     reference = full.loc[common, "walkability_score"]
     bias = cut.loc[common, "walkability_score"] - reference
-    depth = full.loc[common].geometry.centroid.distance(inner.exterior)
-
+    depth = full.loc[common].geometry.centroid.distance(edge)
     bands = []
     for low, high in [(0, 200), (200, 400), (400, np.inf)]:
         mask = (depth >= low) & (depth < high)
@@ -108,17 +103,54 @@ def edge_experiment(boundary, pois, graph) -> dict:
                 }
             )
     return {
-        "truncation_m": REACH_M,
         "cells": len(common),
-        "cells_dropped_as_isolated": len(grid) - len(common),
         "mean_bias": round(float(bias.mean()), 2),
         "by_distance": bands,
+    }
+
+
+def edge_experiment(boundary, pois, graph) -> dict:
+    """범위를 REACH_M만큼 안쪽으로 자르면 점수가 얼마나 낮아지는가."""
+    outer = boundary.to_crs(METRIC_CRS).geometry.iloc[0]
+    inner = outer.buffer(-REACH_M, join_style="mitre")
+    inner_gdf = gpd.GeoDataFrame(geometry=[inner], crs=METRIC_CRS)
+    grid = create_fishnet(inner_gdf, cell_size=125)
+    grid = grid.loc[grid.geometry.centroid.within(inner)].reset_index(drop=True)
+
+    full = score(grid, pois, graph)
+    cut = score(grid, *_clip_inputs(pois, graph, inner))
+    result = _bias_by_depth(full, cut, inner.exterior)
+    return {
+        "truncation_m": REACH_M,
+        **result,
+        "cells_dropped_as_isolated": len(grid) - result["cells"],
+    }
+
+
+def context_buffer_effect(boundary, pois, graph, buffer_m: int) -> dict | None:
+    """실제 연구 경계에서, 버퍼 수집이 점수를 얼마나 바로잡았는가.
+
+    스냅샷이 연구 범위 밖 ``buffer_m``까지 수집된 경우에만 계산한다. 연구 범위
+    격자를 (a) 버퍼 포함 입력과 (b) 연구 범위로 자른 입력으로 각각 점수화하고,
+    (b) - (a)를 경계 거리별로 보고한다. 음수는 버퍼가 없던 이전 방식의 과소평가다.
+    """
+    if not buffer_m or pois["in_study_area"].all():
+        return None
+    study = boundary.to_crs(METRIC_CRS).geometry.iloc[0]
+    grid = create_fishnet(boundary, cell_size=125)
+    full = score(grid, pois, graph)
+    cut = score(grid, *_clip_inputs(pois, graph, study))
+    return {
+        "context_buffer_m": buffer_m,
+        "context_pois": int((~pois["in_study_area"]).sum()),
+        **_bias_by_depth(full, cut, study.exterior),
     }
 
 
 def main() -> dict:
     boundary, pois, graph = make_boundary(), make_pois(), make_street_graph()
     source = json.loads((ROOT / "data/actual/metadata.json").read_text(encoding="utf8"))
+    buffer_m = int(source.get("contextBufferM", 0))
 
     by_cell = {
         size: score(create_fishnet(boundary, cell_size=size), pois, graph)
@@ -158,6 +190,7 @@ def main() -> dict:
             for kind, cells in by_decay.items()
         },
         "edge_effect": edge_experiment(boundary, pois, graph),
+        "context_buffer": context_buffer_effect(boundary, pois, graph, buffer_m),
     }
     out = ROOT / "docs" / "research"
     out.mkdir(parents=True, exist_ok=True)

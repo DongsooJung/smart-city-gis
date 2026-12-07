@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+- **Edge-effect correction.** `scripts/fetch_osm_data.py` now collects POIs and the
+  walk graph 1,600 m beyond the study rectangle on every side (`CONTEXT_BUFFER_M`,
+  the farthest distance the walkability score weights), in 16 Overpass tiles instead
+  of 4. Buffer POIs carry `in_study_area=false`: they serve as destinations for edge
+  cells but are excluded from POI counts, category totals and the dashboard map.
+  Metadata records `collectionBbox`, `contextBufferM` and `studyPoiCount`
+  (`methodVersion` `osm-node-ids-buffered-v4`). Snapshots without the flag are read as
+  before, and their scores are unchanged.
+- `scripts/robustness_analysis.py` reports `context_buffer`: the study-grid score with
+  the buffer minus the score with inputs cut at the study boundary, by distance to the
+  edge. It is `null` until a buffered snapshot is collected.
+
 ### Fixed
 - `Refresh OSM dashboard data` no longer fails on a single Overpass outage. The
   2026-12-02 run died at `curl: (7) Failed to connect to overpass-api.de port 443`

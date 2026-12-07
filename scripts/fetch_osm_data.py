@@ -19,7 +19,7 @@ query is too heavy. This module treats those as expected conditions:
 * **auditability** — every attempt lands in a receipt written next to the raw
   payload, so a later reader can tell which mirror answered and when;
 * **all-or-nothing publication** — the published snapshot is only replaced
-  after all four bounding boxes answer *and* validate.
+  after every bounding-box tile answers *and* validates.
 
 The module is importable on purpose (``scripts`` is a plain directory) so the
 parsing, retry and failover rules can be unit-tested without the network.
@@ -48,13 +48,76 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "actual"
+#: The study rectangle: the only area that is scored and summarised.
 BBOX = "37.480,127.020,37.520,127.080"
-ROAD_BBOXES = [
-    "37.480,127.020,37.500,127.050",
-    "37.480,127.050,37.500,127.080",
-    "37.500,127.020,37.520,127.050",
-    "37.500,127.050,37.520,127.080",
-]
+
+#: Facilities and streets are collected this far *beyond* the study rectangle.
+#: A cell on the boundary still walks to a café across the line, so cutting the
+#: inputs at the boundary systematically under-scores edge cells (measured in
+#: docs/research/robustness.md: -4.8 points within 200 m of a cut). 1,600 m is
+#: the largest distance the walkability score gives weight to (the 20-minute
+#: "far" band), so beyond it a missing facility cannot change any cell's score.
+CONTEXT_BUFFER_M = 1600
+
+#: Largest tile sent to Overpass in one request (degrees of latitude, longitude);
+#: the original 2x2 split of the study rectangle used tiles of this size.
+MAX_TILE_DEG = (0.02, 0.03)
+
+_M_PER_DEG_LAT = 111_320.0
+
+
+def _parse_bbox(bbox: str) -> tuple[float, float, float, float]:
+    south, west, north, east = map(float, bbox.split(","))
+    if not (south < north and west < east):
+        raise ValueError(f"Degenerate bbox: {bbox}")
+    return south, west, north, east
+
+
+def _fmt_bbox(south: float, west: float, north: float, east: float) -> str:
+    return f"{south:.3f},{west:.3f},{north:.3f},{east:.3f}"
+
+
+def expand_bbox(bbox: str, metres: float) -> str:
+    """Grow ``bbox`` by at least ``metres`` on every side.
+
+    Longitude degrees are converted at the latitude closest to the pole, where
+    a degree is shortest, and the result is rounded *outward* to 0.001°, so the
+    buffer is never smaller than requested anywhere along the edge.
+    """
+    if metres < 0:
+        raise ValueError("Buffer must be non-negative")
+    south, west, north, east = _parse_bbox(bbox)
+    dlat = metres / _M_PER_DEG_LAT
+    widest_lat = max(abs(south), abs(north)) + dlat
+    dlon = metres / (_M_PER_DEG_LAT * math.cos(math.radians(widest_lat)))
+    return _fmt_bbox(
+        math.floor((south - dlat) * 1000 - 1e-9) / 1000,
+        math.floor((west - dlon) * 1000 - 1e-9) / 1000,
+        math.ceil((north + dlat) * 1000 + 1e-9) / 1000,
+        math.ceil((east + dlon) * 1000 + 1e-9) / 1000,
+    )
+
+
+def tile_bbox(bbox: str, max_deg: tuple[float, float] = MAX_TILE_DEG) -> list[str]:
+    """Split ``bbox`` into equal tiles no larger than ``max_deg``.
+
+    Tiles share edges exactly, so a node on a seam may arrive twice; ``pois``
+    and ``graph`` deduplicate on OSM IDs.
+    """
+    south, west, north, east = _parse_bbox(bbox)
+    rows = math.ceil(round((north - south) / max_deg[0], 9))
+    cols = math.ceil(round((east - west) / max_deg[1], 9))
+    lats = [south + (north - south) * i / rows for i in range(rows + 1)]
+    lons = [west + (east - west) * j / cols for j in range(cols + 1)]
+    return [
+        _fmt_bbox(lats[i], lons[j], lats[i + 1], lons[j + 1])
+        for i in range(rows)
+        for j in range(cols)
+    ]
+
+
+COLLECTION_BBOX = expand_bbox(BBOX, CONTEXT_BUFFER_M)
+ROAD_BBOXES = tile_bbox(COLLECTION_BBOX)
 
 #: Overpass mirrors in preference order. Every entry serves the *global* planet
 #: (a regional extract such as overpass.osm.ch would silently return an empty
@@ -466,6 +529,10 @@ def tags_of(element: ET.Element) -> dict[str, str]:
 def pois(payloads: Iterable[ET.Element]) -> dict:
     """Build a POI FeatureCollection from one or more Overpass responses.
 
+    Nodes are kept anywhere inside ``COLLECTION_BBOX``; ``in_study_area`` marks
+    the ones inside the scored study rectangle, so the others serve only as
+    destinations for edge cells and stay out of counts and maps.
+
     Node IDs are the identity: two distinct nodes at identical coordinates are
     two facilities, while the same node appearing in two adjacent bbox
     responses is deduplicated. A node that arrives twice with different
@@ -474,7 +541,8 @@ def pois(payloads: Iterable[ET.Element]) -> dict:
     """
     features: list[dict] = []
     seen: dict[str, tuple] = {}
-    south, west, north, east = map(float, BBOX.split(","))
+    south, west, north, east = _parse_bbox(COLLECTION_BBOX)
+    s_south, s_west, s_north, s_east = _parse_bbox(BBOX)
     for element in (element for payload in payloads for element in payload.findall("node")):
         tags = tags_of(element)
         cat = category(tags)
@@ -496,6 +564,7 @@ def pois(payloads: Iterable[ET.Element]) -> dict:
                     "osm_type": "node",
                     "category": cat,
                     "name": tags.get("name"),
+                    "in_study_area": s_west <= lon <= s_east and s_south <= lat <= s_north,
                 },
                 "geometry": {"type": "Point", "coordinates": [lon, lat]},
             }
@@ -579,17 +648,23 @@ def build_snapshot(poi_data: dict, road_data: dict, receipts: Sequence[dict]) ->
         "source": "OpenStreetMap contributors (ODbL)",
         "fetchedAt": max(r["receivedAt"] for r in receipts),
         "bbox": BBOX,
+        "collectionBbox": COLLECTION_BBOX,
+        "contextBufferM": CONTEXT_BUFFER_M,
         "poiCount": len(poi_data["features"]),
+        "studyPoiCount": sum(
+            1 for f in poi_data["features"] if f["properties"]["in_study_area"]
+        ),
         "nodeCount": len(road_data["nodes"]),
         "edgeCount": len(road_data["edges"]),
         "observationDate": None,
         "sourceResponses": list(receipts),
         "scope": (
-            "OSM tagged node POIs within the study rectangle; distinct node IDs, "
-            "not unique real-world facilities. Selected highway centerlines; "
-            "ways/relations are not POIs."
+            "OSM tagged node POIs and selected highway centerlines within the "
+            "collection rectangle (study rectangle plus contextBufferM on every side); "
+            "only POIs with in_study_area=true are counted or mapped. Distinct node IDs, "
+            "not unique real-world facilities; ways/relations are not POIs."
         ),
-        "methodVersion": "osm-node-ids-rectangle-v3",
+        "methodVersion": "osm-node-ids-buffered-v4",
         "comparability": (
             "Previous coordinate/category-deduplicated counts are not a comparable time series."
         ),

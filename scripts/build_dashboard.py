@@ -55,6 +55,10 @@ def make_pois() -> gpd.GeoDataFrame:
     path = ROOT / "data" / "actual" / "gangnam_pois.geojson"
     pois = gpd.read_file(path).to_crs(WGS84)
     if 'opening_year' in pois.columns:pois=pois.drop(columns='opening_year')
+    if 'in_study_area' not in pois.columns:
+        # 버퍼 없이 수집된 이전 스냅샷: 모든 POI가 연구 범위 안에 있다.
+        pois['in_study_area'] = True
+    pois['in_study_area'] = pois['in_study_area'].fillna(False).astype(bool)
     return pois
 
 
@@ -77,7 +81,9 @@ def build():
     built_at=datetime.now(UTC).isoformat()
 
     boundary = make_boundary()
-    pois = make_pois()
+    pois = make_pois()                       # 연구 범위 + 바깥 버퍼(목적지로만 사용)
+    study_pois = pois.loc[pois['in_study_area']].copy()   # 지도·집계 대상
+    context_buffer_m = int(source_metadata.get('contextBufferM', 0))
     grid = create_fishnet(boundary, cell_size=250)
     graph = make_street_graph()
 
@@ -125,7 +131,7 @@ def build():
     grid_geo = json.loads(
         walk[["cell_id", "walkability_score", "score_15min", "network_isolated", "geometry"]].to_crs(WGS84).to_json()
     )
-    pois_geo = json.loads(pois.to_crs(WGS84).to_json())
+    pois_geo = json.loads(study_pois.drop(columns='in_study_area').to_crs(WGS84).to_json())
 
     ws_all = np.array(walk_by_year[latest])
     s15_all = np.array(s15_by_year[latest])
@@ -137,12 +143,13 @@ def build():
         "n_cells": int(len(walk)),
         "n_cells_scored": int(scored_mask.sum()),
         "isolated_cells": int(isolated.sum()),
-        "n_pois": int(len(pois)),
+        "n_pois": int(len(study_pois)),
+        "n_context_pois": int(len(pois) - len(study_pois)),
         "walk_mean": mean_by_year[latest],
         "walk_max": round(float(ws.max()), 1),
         "score15_mean": round(float(np.mean(s15)), 2),
         "pct_15min_ok": round(float(np.mean(s15 >= 4) * 100), 1),
-        "cat_counts": pois["category"].value_counts().to_dict(),
+        "cat_counts": study_pois["category"].value_counts().to_dict(),
         "hist": np.histogram(ws, bins=[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100])[0].tolist(),
         "graph": {
             "nodes": int(graph.number_of_nodes()),
@@ -159,9 +166,12 @@ def build():
                  f"노드의 {stats['graph']['largest_component_share_pct']}%만 최대 연결 요소에 속합니다. "
                  f"시설이 하나도 없는 단절 조각에 붙은 셀 {int(isolated.sum())}개는 거리 점수를 산출할 수 없어 "
                  f"0점으로 두고 통계에서는 제외했습니다. 지도는 회색 점도로 따로 표시합니다.")
+    edge_note=(f"연구 범위 밖 {context_buffer_m}m까지의 시설·도로를 목적지로 함께 사용해 가장자리 효과를 줄였습니다. "
+               f"이 버퍼 안의 POI {stats['n_context_pois']}개는 점수 계산에만 쓰고 지도·집계에서는 뺐습니다."
+               if context_buffer_m else '분석 경계 밖 POI 누락에 따른 가장자리 효과가 있습니다.')
     metadata={**source_metadata,'builtAt':built_at,'observationDate':None,
-              'analysis':{'gridMeters':250,'distanceCrs':'EPSG:5186','coordinateCrs':'EPSG:4326','scoreDistance':'Network shortest-path walking distance on the selected highway graph (undirected)','networkBudgetMeters15MinuteScore':1125,'assumedSpeedKmh':4.5,'meanWeighting':'unweighted cells with a usable network route; road-network isolated cells are excluded from aggregates','isochrone':'undirected selected-highway graph, reachable-node convex hull','networkComponents':stats['graph']['components'],'networkLargestComponentNodes':stats['graph']['largest_component_nodes'],'networkLargestComponentSharePct':stats['graph']['largest_component_share_pct'],'isolatedCellsExcluded':int(isolated.sum()),'scoredCells':int(scored_mask.sum())},
-              'limitations':['강남역 일대 직사각형이며 강남구 행정경계가 아닙니다.','OSM 태그가 있는 노드만 사용하며 시설 전수·way/relation 시설·현장 영업 여부는 미확인입니다.','보행성·6개 생활분류 점수는 선택 도로망의 최단경로 거리(무방향) 기준입니다. 15분은 4.5km/h로 환산한 1125m 보행 예산 가정이며 실제 도보시간 검증값이 아닙니다.',frag_note,'등시선은 선택 도로망 도달노드의 볼록껍질 근사입니다. 보행 통행권·횡단·출입구 연결을 전수 검증하지 않았습니다.','분석 경계 밖 POI 누락에 따른 가장자리 효과가 있습니다.','POI 식별·범위와 도로 중복 제거가 달라 이전 저장본과 증가율·시계열 비교를 하지 않습니다.']}
+              'analysis':{'gridMeters':250,'distanceCrs':'EPSG:5186','coordinateCrs':'EPSG:4326','scoreDistance':'Network shortest-path walking distance on the selected highway graph (undirected)','networkBudgetMeters15MinuteScore':1125,'assumedSpeedKmh':4.5,'meanWeighting':'unweighted cells with a usable network route; road-network isolated cells are excluded from aggregates','isochrone':'undirected selected-highway graph, reachable-node convex hull','networkComponents':stats['graph']['components'],'networkLargestComponentNodes':stats['graph']['largest_component_nodes'],'networkLargestComponentSharePct':stats['graph']['largest_component_share_pct'],'isolatedCellsExcluded':int(isolated.sum()),'scoredCells':int(scored_mask.sum()),'contextBufferMeters':context_buffer_m,'contextPois':stats['n_context_pois']},
+              'limitations':['강남역 일대 직사각형이며 강남구 행정경계가 아닙니다.','OSM 태그가 있는 노드만 사용하며 시설 전수·way/relation 시설·현장 영업 여부는 미확인입니다.','보행성·6개 생활분류 점수는 선택 도로망의 최단경로 거리(무방향) 기준입니다. 15분은 4.5km/h로 환산한 1125m 보행 예산 가정이며 실제 도보시간 검증값이 아닙니다.',frag_note,'등시선은 선택 도로망 도달노드의 볼록껍질 근사입니다. 보행 통행권·횡단·출입구 연결을 전수 검증하지 않았습니다.',edge_note,'POI 식별·범위와 도로 중복 제거가 달라 이전 저장본과 증가율·시계열 비교를 하지 않습니다.']}
     public_data=dash_dir/'data';public_data.mkdir(exist_ok=True)
     for name,obj in [('metadata.json',metadata),('stats.json',stats),('grid.geojson',grid_geo),('pois.geojson',pois_geo),('isochrones.geojson',iso_geo)]:
         (public_data/name).write_text(json.dumps(obj,ensure_ascii=False,indent=2 if name in ['metadata.json','stats.json'] else None)+'\n',encoding='utf8')
@@ -190,7 +200,7 @@ def build():
 
     print(f"grid cells : {len(walk)}")
     print(f"isolated   : {int(isolated.sum())} cells (도로망 단절, 집계 제외)")
-    print(f"pois       : {len(pois)}  (연도범위 {min(YEARS)}-{max(YEARS)})")
+    print(f"pois       : {len(study_pois)} in study area + {len(pois) - len(study_pois)} context (buffer {context_buffer_m} m)")
     print("연도별 평균 보행성:", {y: mean_by_year[y] for y in YEARS})
     print(f"isochrone  : {len(iso.isochrones)} bands @ 강남역 {ISO_TIMES}min")
     print(f"→ {dash_dir / 'index.html'}")

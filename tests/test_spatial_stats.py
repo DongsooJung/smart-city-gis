@@ -85,6 +85,17 @@ def test_benjamini_hochberg_known_values_and_nan():
     assert np.isnan(q[2])
 
 
+def test_mean_valued_cell_is_never_significant():
+    # 중심값이 평균과 같으면 모든 순열에서 local I = 0이므로 p = 1이어야 한다.
+    values = np.full((5, 5), -0.5)
+    values[1:4, 1:4] = 1.0
+    values[2, 2] = 0.0
+    for shift in (0.0, 0.1):  # 0.1: 평균을 뺄 때 반올림 오차가 남는 경우
+        result = local_moran(values.ravel() + shift, contiguity_weights(lattice(5)), 9999)
+        assert result["p_value"].iloc[12] == 1.0
+        assert result["cluster"].iloc[12] == "ns"
+
+
 def test_island_is_reported_not_tested():
     grid = lattice(4, gap_cell=True)
     result = local_moran(np.arange(17.0), contiguity_weights(grid), 99)

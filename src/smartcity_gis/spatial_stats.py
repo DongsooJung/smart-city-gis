@@ -141,7 +141,10 @@ def local_moran(
     draws = np.array([rng.choice(n - 1, size=k_max, replace=False) for _ in range(permutations)])
 
     p = np.full(n, np.nan)
-    for i in np.flatnonzero(degree):
+    # 값이 평균과 같은 셀은 어떤 순열에서도 local I = 0이라 검정할 것이 없다 (p = 1).
+    at_mean = np.abs(z) <= 1e-12 * max(1.0, np.abs(np.asarray(values, dtype=float)).max())
+    p[(degree > 0) & at_mean] = 1.0
+    for i in np.flatnonzero((degree > 0) & ~at_mean):
         picks = draws[:, : degree[i]]
         picks = picks + (picks >= i)
         null_lag = z[picks] @ w.data[w.indptr[i] : w.indptr[i + 1]]

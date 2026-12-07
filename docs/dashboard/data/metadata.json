@@ -1,7 +1,7 @@
 {
   "sourceMode": "geofabrik-osm",
   "source": "OpenStreetMap contributors (ODbL)",
-  "fetchedAt": "2026-12-07T12:38:12.256999+00:00",
+  "fetchedAt": "2026-12-07T13:48:22.186884+00:00",
   "bbox": "37.480,127.020,37.520,127.080",
   "collectionBbox": "37.465,127.001,37.535,127.099",
   "contextBufferM": 1600,
@@ -15,22 +15,23 @@
       "endpoint": "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf",
       "url": "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf",
       "method": "GET",
-      "startedAt": "2026-12-07T12:33:24.469100+00:00",
-      "receivedAt": "2026-12-07T12:38:12.256999+00:00",
+      "startedAt": "2026-12-07T13:43:16.175037+00:00",
+      "receivedAt": "2026-12-07T13:48:22.186884+00:00",
       "bytes": 293633816,
       "sha256": "ccdc203962a01c7e9147485c9bfb92df4570f4dbf7abafc447c5a0ab796c67fc",
       "md5Verified": true,
       "attempt": 1,
+      "ipv4Only": false,
       "bbox": "37.465,127.001,37.535,127.099",
       "osmBaseTimestamp": "2026-12-06T21:21:20Z",
       "osmium": "osmium version 1.19.0"
     }
   ],
   "scope": "OSM tagged node POIs and selected highway centerlines within the collection rectangle (study rectangle plus contextBufferM on every side); only POIs with in_study_area=true are counted or mapped. Distinct node IDs, not unique real-world facilities; ways/relations are not POIs.",
-  "methodVersion": "osm-node-ids-buffered-v4",
+  "methodVersion": "osm-node-ids-buffered-v5",
   "comparability": "Previous coordinate/category-deduplicated counts are not a comparable time series.",
   "graphLimitations": "Undirected selected-highway graph; foot/access restrictions, crossings and connectivity to actual entrances not verified.",
-  "builtAt": "2026-12-07T12:38:27.369354+00:00",
+  "builtAt": "2026-12-07T13:48:36.887049+00:00",
   "analysis": {
     "gridMeters": 250,
     "distanceCrs": "EPSG:5186",
@@ -46,7 +47,8 @@
     "isolatedCellsExcluded": 10,
     "scoredCells": 386,
     "contextBufferMeters": 1600,
-    "contextPois": 8625
+    "contextPois": 8625,
+    "edgeDependence": "buffer_gain = walkability with the context buffer minus walkability with inputs cut as the unbuffered collector cut them (previous_collector); null where either is unscorable. edge_rescued = unscorable without the buffer, scorable with it."
   },
   "limitations": [
     "강남역 일대 직사각형이며 강남구 행정경계가 아닙니다.",

@@ -77,9 +77,11 @@ def make_street_graph() -> nx.Graph:
     payload = json.loads((ROOT / "data" / "actual" / "gangnam_walk_graph.json").read_text())
     graph = nx.Graph()
     for node, (lon, lat) in payload["nodes"].items(): graph.add_node(int(node), x=lon, y=lat)
-    for a, b, length, *way in payload["edges"]:
-        # 4번째 값(OSM way ID)은 v5 수집부터 있다. 이전 스냅샷은 None.
-        graph.add_edge(a, b, length=length, way=way[0] if way else None)
+    for a, b, length, *rest in payload["edges"]:
+        # 4번째 값: 이 구간을 포함하는 OSM way ID 목록(v6). v5는 단일 ID, 이전 스냅샷은 없음.
+        ways = rest[0] if rest else None
+        graph.add_edge(a, b, length=length,
+                       ways=tuple(ways) if isinstance(ways, list) else (ways,) if ways is not None else ())
     return graph
 
 

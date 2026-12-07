@@ -21,7 +21,7 @@ def _graph(ways=True):
     graph.add_node(11, x=127.060, y=37.495)
     # way 7: 0-1-2-3 (경계를 가로지름), way 8: 10-11 (완전히 밖)
     for a, b, way in [(0, 1, 7), (1, 2, 7), (2, 3, 7), (10, 11, 8)]:
-        graph.add_edge(a, b, length=1.0, way=way if ways else None)
+        graph.add_edge(a, b, length=1.0, ways=(way,) if ways else ())
     return graph
 
 
@@ -74,3 +74,15 @@ def test_distance_to_boundary_is_measured_from_the_centroid():
     area = box(0, 0, 1000, 1000)
     cells = gpd.GeoDataFrame(geometry=[box(0, 0, 100, 100), box(450, 450, 550, 550)], crs=METRIC_CRS)
     assert np.allclose(distance_to_boundary(cells, area), [50, 500])
+
+
+def test_shared_segment_survives_when_any_of_its_ways_is_selected():
+    # Codex 리뷰(PR #18) 사례: 경계 밖 구간 2-3을 밖에만 있는 way 9와 경계 횡단 way 7이 공유.
+    # way 7을 받으면 2-3도 함께 오므로 남아야 하고, way 9만의 구간 3-20은 빠져야 한다.
+    graph = _graph()
+    graph.edges[2, 3]["ways"] = (9, 7)
+    graph.add_node(20, x=127.070, y=37.49)
+    graph.add_edge(3, 20, length=1.0, ways=(9,))
+    _, clipped = clip_inputs(POIS, graph, _area(), "previous_collector")
+    assert clipped.has_edge(2, 3)
+    assert not clipped.has_edge(3, 20)

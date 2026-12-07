@@ -10,7 +10,9 @@ Three ways of cutting the road graph to an ``area``:
 ``"previous_collector"``
     What the unbuffered Overpass collector returned: every way that intersects
     the area (``way(bbox)``) with all of its nodes (``(._;>;)``). Needs the OSM
-    way ID on each edge (``way`` edge attribute); see :func:`clip_inputs`.
+    way IDs on each edge (``ways`` edge attribute: every way containing the
+    segment, since a shared segment comes back with either way); see
+    :func:`clip_inputs`.
 ``"crossing_edges"``
     Every edge with at least one end inside the area. Used when way IDs are
     not available; it keeps the first segment past the boundary but not the
@@ -43,7 +45,7 @@ __all__ = ["ClipMode", "clip_inputs", "distance_to_boundary", "has_way_ids"]
 def has_way_ids(graph: nx.Graph) -> bool:
     """True when every edge carries the OSM way it came from."""
     return graph.number_of_edges() > 0 and all(
-        data.get("way") is not None for _, _, data in graph.edges(data=True)
+        data.get("ways") for _, _, data in graph.edges(data=True)
     )
 
 
@@ -68,7 +70,7 @@ def clip_inputs(
 
     Args:
         pois: facilities (any CRS).
-        graph: walk graph with ``x``/``y`` (WGS84) on nodes; ``way`` on edges
+        graph: walk graph with ``x``/``y`` (WGS84) on nodes; ``ways`` on edges
             for ``mode="previous_collector"``.
         area: polygon in ``METRIC_CRS``.
         mode: how roads are cut; see the module docstring.
@@ -90,12 +92,15 @@ def clip_inputs(
         xy = dict(zip(ids, points, strict=True))
         selected: set = set()
         for a, b, data in graph.edges(data=True):
-            way = data["way"]
-            if way in selected:
+            if selected.issuperset(data["ways"]):
                 continue
             if a in inside or b in inside or LineString([xy[a], xy[b]]).intersects(area):
-                selected.add(way)
-        edges = [(a, b) for a, b, data in graph.edges(data=True) if data["way"] in selected]
+                selected.update(data["ways"])
+        # 공유 구간은 그 구간을 가진 way 중 하나라도 선택되면 남는다.
+        edges = [
+            (a, b) for a, b, data in graph.edges(data=True)
+            if not selected.isdisjoint(data["ways"])
+        ]
     else:
         raise ValueError(f"Unknown clip mode: {mode}")
 

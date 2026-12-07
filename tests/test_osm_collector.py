@@ -168,7 +168,19 @@ def test_border_ways_and_reverse_edges_are_deduplicated_without_changing_lengths
     # 0.001° 경도 차 @ 위도 37.49 ≈ 88m
     assert 80 < result["edges"][0][2] < 100
     # 4번째 값은 OSM way ID: 버퍼 없는 수집을 재현할 때 쓴다
-    assert result["edges"][0][3] == 17
+    assert result["edges"][0][3] == [17]
+
+
+def test_segment_shared_by_two_ways_records_both():
+    payload = xml(
+        '<node id="1" lon="127.04" lat="37.49"/><node id="2" lon="127.041" lat="37.49"/>'
+        '<node id="3" lon="127.042" lat="37.49"/>'
+        '<way id="7"><nd ref="1"/><nd ref="2"/><tag k="highway" v="footway"/></way>'
+        '<way id="8"><nd ref="3"/><nd ref="2"/><nd ref="1"/><tag k="highway" v="residential"/></way>'
+    )
+    edges = {tuple(sorted(e[:2])): e[3] for e in m.graph([payload])["edges"]}
+    assert sorted(edges[(1, 2)]) == [7, 8]
+    assert edges[(2, 3)] == [8]
 
 
 def test_unknown_highway_types_are_not_walk_edges():

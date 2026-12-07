@@ -7,9 +7,10 @@
   the study boundary from a buffered one, in three modes (`previous_collector`: whole
   OSM ways that touch the area, as the unbuffered `way(bbox)` query returned them;
   `crossing_edges`; `induced`), and `distance_to_boundary`.
-- Walk-graph edges carry their OSM way ID (`[a, b, length_m, way_id]`,
-  `methodVersion` `osm-node-ids-buffered-v5`), so `previous_collector` is exact.
-  Older three-element edges still load.
+- Walk-graph edges carry the IDs of every OSM way that contains them
+  (`[a, b, length_m, [way_id, ...]]`, `methodVersion` `osm-node-ids-buffered-v6`), so
+  `previous_collector` is exact: a segment shared by two ways is kept when either way
+  touches the study area. Older edges without way IDs still load.
 - Dashboard **edge dependence**: each cell gets `distance_to_edge_m`, `buffer_gain`
   (score with the buffer minus score with inputs cut at the boundary) and
   `edge_rescued` (unscorable without the buffer). A toggle outlines cells that gain at

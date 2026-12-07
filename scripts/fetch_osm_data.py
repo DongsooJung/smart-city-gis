@@ -19,7 +19,7 @@ query is too heavy. This module treats those as expected conditions:
 * **auditability** — every attempt lands in a receipt written next to the raw
   payload, so a later reader can tell which mirror answered and when;
 * **all-or-nothing publication** — the published snapshot is only replaced
-  after all four bounding boxes answer *and* validate.
+  after every bounding-box tile answers *and* validates.
 
 The module is importable on purpose (``scripts`` is a plain directory) so the
 parsing, retry and failover rules can be unit-tested without the network.
@@ -28,12 +28,14 @@ parsing, retry and failover rules can be unit-tested without the network.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import itertools
 import json
 import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -48,13 +50,92 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data" / "actual"
+#: The study rectangle: the only area that is scored and summarised.
 BBOX = "37.480,127.020,37.520,127.080"
-ROAD_BBOXES = [
-    "37.480,127.020,37.500,127.050",
-    "37.480,127.050,37.500,127.080",
-    "37.500,127.020,37.520,127.050",
-    "37.500,127.050,37.520,127.080",
-]
+
+#: Facilities and streets are collected this far *beyond* the study rectangle.
+#: A cell on the boundary still walks to a café across the line, so cutting the
+#: inputs at the boundary systematically under-scores edge cells (measured in
+#: docs/research/robustness.md: -4.8 points within 200 m of a cut). 1,600 m is
+#: the largest distance the walkability score gives weight to (the 20-minute
+#: "far" band), so beyond it a missing facility cannot change any cell's score.
+CONTEXT_BUFFER_M = 1600
+
+#: Largest tile sent to Overpass in one request (degrees of latitude, longitude);
+#: the original 2x2 split of the study rectangle used tiles of this size.
+MAX_TILE_DEG = (0.02, 0.03)
+
+_M_PER_DEG_LAT = 111_320.0
+
+
+def _parse_bbox(bbox: str) -> tuple[float, float, float, float]:
+    south, west, north, east = map(float, bbox.split(","))
+    if not (south < north and west < east):
+        raise ValueError(f"Degenerate bbox: {bbox}")
+    return south, west, north, east
+
+
+def _fmt_bbox(south: float, west: float, north: float, east: float) -> str:
+    return f"{south:.3f},{west:.3f},{north:.3f},{east:.3f}"
+
+
+def expand_bbox(bbox: str, metres: float) -> str:
+    """Grow ``bbox`` by at least ``metres`` on every side.
+
+    Longitude degrees are converted at the latitude closest to the pole, where
+    a degree is shortest, and the result is rounded *outward* to 0.001°, so the
+    buffer is never smaller than requested anywhere along the edge.
+    """
+    if metres < 0:
+        raise ValueError("Buffer must be non-negative")
+    south, west, north, east = _parse_bbox(bbox)
+    dlat = metres / _M_PER_DEG_LAT
+    widest_lat = max(abs(south), abs(north)) + dlat
+    dlon = metres / (_M_PER_DEG_LAT * math.cos(math.radians(widest_lat)))
+    return _fmt_bbox(
+        math.floor((south - dlat) * 1000 - 1e-9) / 1000,
+        math.floor((west - dlon) * 1000 - 1e-9) / 1000,
+        math.ceil((north + dlat) * 1000 + 1e-9) / 1000,
+        math.ceil((east + dlon) * 1000 + 1e-9) / 1000,
+    )
+
+
+def tile_bbox(bbox: str, max_deg: tuple[float, float] = MAX_TILE_DEG) -> list[str]:
+    """Split ``bbox`` into equal tiles no larger than ``max_deg``.
+
+    Tiles share edges exactly, so a node on a seam may arrive twice; ``pois``
+    and ``graph`` deduplicate on OSM IDs.
+    """
+    south, west, north, east = _parse_bbox(bbox)
+    rows = math.ceil(round((north - south) / max_deg[0], 9))
+    cols = math.ceil(round((east - west) / max_deg[1], 9))
+    lats = [south + (north - south) * i / rows for i in range(rows + 1)]
+    lons = [west + (east - west) * j / cols for j in range(cols + 1)]
+    return [
+        _fmt_bbox(lats[i], lons[j], lats[i + 1], lons[j + 1])
+        for i in range(rows)
+        for j in range(cols)
+    ]
+
+
+def split_bbox(bbox: str) -> list[str]:
+    """Quarter ``bbox`` (2x2) for a retry after the whole tile kept timing out."""
+    south, west, north, east = _parse_bbox(bbox)
+    return tile_bbox(bbox, ((north - south) / 2, (east - west) / 2))
+
+
+#: Server-side Overpass time budget in seconds. The client timeout (``--timeout``)
+#: must stay above it, or the client hangs up on a query the server would finish.
+QUERY_TIMEOUT_S = 180
+
+#: How many times a tile that keeps timing out may be quartered (2 -> 1/16 area).
+MAX_SPLIT_DEPTH = 2
+
+#: Attempts spent on a tile before quartering it; the last level gets the full policy.
+ATTEMPTS_BEFORE_SPLIT = 3
+
+COLLECTION_BBOX = expand_bbox(BBOX, CONTEXT_BUFFER_M)
+ROAD_BBOXES = tile_bbox(COLLECTION_BBOX)
 
 #: Overpass mirrors in preference order. Every entry serves the *global* planet
 #: (a regional extract such as overpass.osm.ch would silently return an empty
@@ -211,7 +292,7 @@ def build_query(bbox: str) -> str:
     railway = "^(station|subway_entrance)$"
     highway = "|".join(sorted(WALK_HIGHWAYS))
     return (
-        f"[out:xml][timeout:60];("
+        f"[out:xml][timeout:{QUERY_TIMEOUT_S}];("
         f'node({bbox})[amenity~"{amenity}"];'
         f'node({bbox})[leisure~"{leisure}"];'
         f'node({bbox})[railway~"{railway}"];'
@@ -417,6 +498,192 @@ def request_map(
     return root, outcome.receipt
 
 
+def fetch_tiles(
+    bboxes: Sequence[str],
+    fetch: Callable[[str, int], tuple[ET.Element, dict]],
+    *,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    max_depth: int = MAX_SPLIT_DEPTH,
+    attempts_before_split: int = ATTEMPTS_BEFORE_SPLIT,
+) -> list[tuple[ET.Element, dict]]:
+    """Fetch every tile, quartering any tile the mirrors keep timing out on.
+
+    2026-12-07: the buffered collection failed because one dense tile
+    (Apgujeong/Cheongdam) returned ``504 Gateway Time-out`` from every mirror,
+    and the all-or-nothing rule then threw away the fifteen tiles that worked.
+    A heavy tile is a property of the query, not of the mirror, so retrying the
+    same box elsewhere rarely helps; a smaller box usually does.
+
+    Only :class:`OverpassUnavailable` triggers a split. A rejected query or an
+    invalid payload would fail the same way at any size, so those still abort.
+    Children share their parent's edges exactly, and ``pois``/``graph``
+    deduplicate seam nodes on OSM IDs.
+    """
+    results: list[tuple[ET.Element, dict]] = []
+
+    def visit(bbox: str, depth: int) -> None:
+        last_level = depth >= max_depth
+        attempts = max_attempts if last_level else min(attempts_before_split, max_attempts)
+        try:
+            results.append(fetch(bbox, attempts))
+        except OverpassUnavailable as exc:
+            if last_level:
+                raise
+            print(f"Tile {bbox} unavailable ({exc}); splitting into 4", file=sys.stderr)
+            for child in split_bbox(bbox):
+                visit(child, depth + 1)
+
+    for bbox in bboxes:
+        visit(bbox, 0)
+    return results
+
+
+# ----------------------------------------------------------------------
+# Geofabrik extract (default source)
+# ----------------------------------------------------------------------
+#: Daily South Korea extract of the same OSM planet that Overpass serves.
+#: One static download is not rate-limited the way Overpass is: the monthly
+#: Overpass refresh failed every month from 2026-09 to 2026-12 on GitHub
+#: runners, and two buffered attempts on 2026-12-07 died on 504/HTML error
+#: pages even for 400 m tiles.
+GEOFABRIK_URL = "https://download.geofabrik.de/asia/south-korea-latest.osm.pbf"
+
+#: osmium tags-filter expressions equivalent to ``build_query``. Category and
+#: highway-type rules are applied afterwards by ``pois``/``graph``, exactly as
+#: for an Overpass payload.
+PBF_FILTERS = (
+    "n/amenity",
+    "n/leisure",
+    "n/railway",
+    "n/highway=bus_stop",
+    "n/public_transport=platform",
+    "n/shop",
+    "w/highway",
+)
+
+
+def _sha256_and_size(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def download_extract(url: str, dest: Path, *, timeout: float = 120.0) -> dict:
+    """Download ``url`` to ``dest`` and check it against Geofabrik's ``.md5``."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    started = datetime.now(UTC).isoformat()
+    headers = {"User-Agent": USER_AGENT}
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as r, dest.open("wb") as out:
+        for chunk in iter(lambda: r.read(1 << 20), b""):
+            out.write(chunk)
+    with urllib.request.urlopen(
+        urllib.request.Request(url + ".md5", headers=headers), timeout=timeout
+    ) as r:
+        expected_md5 = r.read().decode().split()[0]
+    md5 = hashlib.md5(usedforsecurity=False)
+    with dest.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            md5.update(chunk)
+    if md5.hexdigest() != expected_md5:
+        raise ValueError(f"Extract checksum mismatch for {url}")
+    sha256, size = _sha256_and_size(dest)
+    return {
+        "endpoint": url,
+        "url": url,
+        "method": "GET",
+        "startedAt": started,
+        "receivedAt": datetime.now(UTC).isoformat(),
+        "bytes": size,
+        "sha256": sha256,
+        "md5Verified": True,
+    }
+
+
+def _osmium(*args: str) -> str:
+    return subprocess.run(
+        ["osmium", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def extract_from_pbf(pbf: Path, bbox: str, work_dir: Path) -> tuple[ET.Element, dict]:
+    """Cut ``bbox`` out of an OSM extract and return an Overpass-shaped payload.
+
+    ``osmium extract --strategy complete_ways`` keeps every node of a way that
+    crosses the box, matching Overpass's ``(._;>;)`` recursion. The extract's
+    replication timestamp becomes ``<meta osm_base>`` so the payload passes the
+    same validation and provenance rules as an Overpass response.
+    """
+    south, west, north, east = _parse_bbox(bbox)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    clipped = work_dir / "collection.osm.pbf"
+    filtered = work_dir / "collection.osm"
+    _osmium(
+        "extract", "--bbox", f"{west},{south},{east},{north}",
+        "--strategy", "complete_ways", "--overwrite", "-o", str(clipped), str(pbf),
+    )
+    _osmium("tags-filter", "--overwrite", "-o", str(filtered), str(clipped), *PBF_FILTERS)
+    timestamp = _osmium("fileinfo", "-g", "header.option.osmosis_replication_timestamp", str(pbf))
+    if not timestamp:
+        raise ValueError(f"Extract has no replication timestamp: {pbf}")
+
+    root = ET.parse(filtered).getroot()
+    meta = ET.Element("meta", {"osm_base": timestamp})
+    root.insert(0, meta)
+    validate_osm_payload(ET.tostring(root))
+    version = _osmium("--version").splitlines()[0]
+    return root, {"bbox": bbox, "osmBaseTimestamp": timestamp, "osmium": version}
+
+
+def download_with_retry(
+    url: str,
+    dest: Path,
+    *,
+    attempts: int = 4,
+    base_delay: float = 15.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict:
+    """``download_extract`` with backoff for connection-level failures.
+
+    2026-12-07: a runner got ``[Errno 101] Network is unreachable`` once, then
+    the same download succeeded on the next run. A checksum mismatch is not
+    retried: it means the file changed or was corrupted, not a flaky network.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            receipt = download_extract(url, dest)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == attempts:
+                raise
+            delay = base_delay * 2 ** (attempt - 1)
+            print(f"Download attempt {attempt} failed ({exc}); retrying in {delay:.0f}s",
+                  file=sys.stderr)
+            sleep(delay)
+        else:
+            return {**receipt, "attempt": attempt}
+    raise AssertionError("unreachable")
+
+
+def collect_from_geofabrik(raw_dir: Path, url: str = GEOFABRIK_URL) -> tuple[list, list]:
+    """Download the extract once and cut the collection rectangle from it."""
+    pbf = raw_dir / Path(urllib.parse.urlparse(url).path).name
+    try:
+        receipt = download_with_retry(url, pbf)
+        root, extract_receipt = extract_from_pbf(pbf, COLLECTION_BBOX, raw_dir)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        _write_failure(raw_dir, COLLECTION_BBOX, str(exc))
+        raise ValueError(f"Geofabrik extract failed: {exc}") from exc
+    receipt = {**receipt, **extract_receipt}
+    (raw_dir / "geofabrik.receipt.json").write_text(
+        json.dumps(receipt, indent=2) + "\n", encoding="utf8"
+    )
+    return [root], [receipt]
+
+
 def _write_failure(raw_dir: Path, bbox: str, message: str) -> None:
     failure = {
         "bbox": bbox,
@@ -466,6 +733,10 @@ def tags_of(element: ET.Element) -> dict[str, str]:
 def pois(payloads: Iterable[ET.Element]) -> dict:
     """Build a POI FeatureCollection from one or more Overpass responses.
 
+    Nodes are kept anywhere inside ``COLLECTION_BBOX``; ``in_study_area`` marks
+    the ones inside the scored study rectangle, so the others serve only as
+    destinations for edge cells and stay out of counts and maps.
+
     Node IDs are the identity: two distinct nodes at identical coordinates are
     two facilities, while the same node appearing in two adjacent bbox
     responses is deduplicated. A node that arrives twice with different
@@ -474,7 +745,8 @@ def pois(payloads: Iterable[ET.Element]) -> dict:
     """
     features: list[dict] = []
     seen: dict[str, tuple] = {}
-    south, west, north, east = map(float, BBOX.split(","))
+    south, west, north, east = _parse_bbox(COLLECTION_BBOX)
+    s_south, s_west, s_north, s_east = _parse_bbox(BBOX)
     for element in (element for payload in payloads for element in payload.findall("node")):
         tags = tags_of(element)
         cat = category(tags)
@@ -496,6 +768,7 @@ def pois(payloads: Iterable[ET.Element]) -> dict:
                     "osm_type": "node",
                     "category": cat,
                     "name": tags.get("name"),
+                    "in_study_area": s_west <= lon <= s_east and s_south <= lat <= s_north,
                 },
                 "geometry": {"type": "Point", "coordinates": [lon, lat]},
             }
@@ -572,24 +845,32 @@ def _finite(value: float) -> bool:
     return math.isfinite(value)
 
 
-def build_snapshot(poi_data: dict, road_data: dict, receipts: Sequence[dict]) -> dict:
+def build_snapshot(
+    poi_data: dict, road_data: dict, receipts: Sequence[dict], source: str = "overpass"
+) -> dict:
     """Assemble the metadata document that accompanies the published snapshot."""
     return {
-        "sourceMode": "overpass-osm",
+        "sourceMode": f"{source}-osm",
         "source": "OpenStreetMap contributors (ODbL)",
         "fetchedAt": max(r["receivedAt"] for r in receipts),
         "bbox": BBOX,
+        "collectionBbox": COLLECTION_BBOX,
+        "contextBufferM": CONTEXT_BUFFER_M,
         "poiCount": len(poi_data["features"]),
+        "studyPoiCount": sum(
+            1 for f in poi_data["features"] if f["properties"]["in_study_area"]
+        ),
         "nodeCount": len(road_data["nodes"]),
         "edgeCount": len(road_data["edges"]),
         "observationDate": None,
         "sourceResponses": list(receipts),
         "scope": (
-            "OSM tagged node POIs within the study rectangle; distinct node IDs, "
-            "not unique real-world facilities. Selected highway centerlines; "
-            "ways/relations are not POIs."
+            "OSM tagged node POIs and selected highway centerlines within the "
+            "collection rectangle (study rectangle plus contextBufferM on every side); "
+            "only POIs with in_study_area=true are counted or mapped. Distinct node IDs, "
+            "not unique real-world facilities; ways/relations are not POIs."
         ),
-        "methodVersion": "osm-node-ids-rectangle-v3",
+        "methodVersion": "osm-node-ids-buffered-v4",
         "comparability": (
             "Previous coordinate/category-deduplicated counts are not a comparable time series."
         ),
@@ -666,9 +947,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="comma-separated Overpass mirrors in preference order "
         "(default: $OVERPASS_ENDPOINTS, else the built-in list)",
     )
+    parser.add_argument(
+        "--source",
+        choices=("geofabrik", "overpass"),
+        default="geofabrik",
+        help="geofabrik: one daily regional extract cut with osmium (default); "
+        "overpass: tiled Overpass API queries with mirror failover",
+    )
+    parser.add_argument("--extract-url", default=GEOFABRIK_URL)
     parser.add_argument("--attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument("--timeout", type=float, default=QUERY_TIMEOUT_S + 30.0)
     return parser.parse_args(argv)
+
+
+def _collect_from_overpass(args, endpoints, policy) -> tuple[list, list]:
+    fetched = fetch_tiles(
+        ROAD_BBOXES,
+        lambda bbox, attempts: request_map(
+            bbox,
+            args.raw_dir,
+            endpoints=endpoints,
+            policy=dataclasses.replace(policy, max_attempts=attempts),
+            timeout=args.timeout,
+        ),
+        max_attempts=policy.max_attempts,
+    )
+    payloads, receipts = zip(*fetched, strict=True)
+    return list(payloads), list(receipts)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -676,17 +981,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     endpoints = _split_endpoints(args.endpoints)
     policy = RetryPolicy(max_attempts=args.attempts)
     try:
-        fetched = [
-            request_map(
-                bbox,
-                args.raw_dir,
-                endpoints=endpoints,
-                policy=policy,
-                timeout=args.timeout,
-            )
-            for bbox in ROAD_BBOXES
-        ]
-        payloads, receipts = zip(*fetched, strict=True)
+        if args.source == "geofabrik":
+            payloads, receipts = collect_from_geofabrik(args.raw_dir, args.extract_url)
+        else:
+            payloads, receipts = _collect_from_overpass(args, endpoints, policy)
         poi_data = pois(payloads)
         road_data = graph(payloads)
         _validate_snapshot(poi_data, road_data)
@@ -694,7 +992,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"OSM refresh aborted; existing snapshot retained. {exc}", file=sys.stderr)
         return 1
 
-    meta = build_snapshot(poi_data, road_data, receipts)
+    meta = build_snapshot(poi_data, road_data, receipts, args.source)
     publish({"pois": poi_data, "graph": road_data, "meta": meta})
     print(
         json.dumps(

@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Changed
+- **Edge-effect correction.** `scripts/fetch_osm_data.py` now collects POIs and the
+  walk graph 1,600 m beyond the study rectangle on every side (`CONTEXT_BUFFER_M`,
+  the farthest distance the walkability score weights), in 16 Overpass tiles instead
+  of 4. Buffer POIs carry `in_study_area=false`: they serve as destinations for edge
+  cells but are excluded from POI counts, category totals and the dashboard map.
+  Metadata records `collectionBbox`, `contextBufferM` and `studyPoiCount`
+  (`methodVersion` `osm-node-ids-buffered-v4`). Snapshots without the flag are read as
+  before, and their scores are unchanged.
+- **Collection source.** `fetch_osm_data.py --source geofabrik` (now the default and
+  what the monthly workflow runs) downloads Geofabrik's daily South Korea extract,
+  verifies its published MD5, records its SHA-256 and replication timestamp, and cuts
+  the collection rectangle with `osmium extract --strategy complete_ways` plus
+  `osmium tags-filter`. The result is shaped like an Overpass payload, so POI and graph
+  rules are unchanged. The scheduled Overpass refresh had failed every month from
+  2026-09 to 2026-12, and two buffered attempts on 2026-12-07 failed on 504 and HTML
+  error pages even for 400 m tiles. `--source overpass` remains available.
+- A tile that every mirror times out on is quartered and retried (up to twice,
+  1/16 of the area) instead of aborting the refresh; the first buffered run failed on
+  `504 Gateway Time-out` for the dense Apgujeong/Cheongdam tile. The Overpass query
+  budget is raised from 60 s to 180 s and the client timeout default to 210 s.
+- `scripts/robustness_analysis.py` reports `context_buffer`: the study-grid score with
+  the buffer minus the score with inputs cut at the study boundary, by distance to the
+  edge. It is `null` until a buffered snapshot is collected.
+
 ### Fixed
 - `Refresh OSM dashboard data` no longer fails on a single Overpass outage. The
   2026-12-02 run died at `curl: (7) Failed to connect to overpass-api.de port 443`

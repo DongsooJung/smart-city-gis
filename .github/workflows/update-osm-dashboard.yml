@@ -26,10 +26,17 @@ jobs:
           cache: pip
 
       - name: Install dashboard dependencies
-        run: pip install "numpy>=1.26" "networkx>=3.2" "geopandas>=0.14" "scipy>=1.11"
+        # The package itself, so build_dashboard.py gets every runtime dependency
+        # (a hand-picked list missed python-dotenv on 2026-12-07).
+        run: pip install .
 
+      - name: Install osmium-tool
+        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
+
+      # Geofabrik's daily extract instead of Overpass: the Overpass refresh failed
+      # on every scheduled run from 2026-09 to 2026-12 on GitHub runners.
       - name: Fetch OpenStreetMap snapshot
-        run: python scripts/fetch_osm_data.py
+        run: python scripts/fetch_osm_data.py --source geofabrik
 
       - name: Build dashboard
         run: python scripts/build_dashboard.py
@@ -38,7 +45,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/actual docs/dashboard/index.html
+          git add data/actual docs/dashboard/index.html docs/dashboard/data
           if git diff --cached --quiet; then
             echo "No dashboard changes"
             exit 0

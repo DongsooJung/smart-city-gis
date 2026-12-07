@@ -35,6 +35,7 @@ pip install "smartcity-gis[stats]"     # + PySAL 공간통계
 | Isochrone 등시선 (networkx) | `accessibility.py` | ✅ 구현 | ✅ |
 | 15분 도시 지수 (Moreno 2021) | `accessibility.py` | ✅ 구현 (직선거리 + 네트워크 거리) | ✅ |
 | 공간 추론 (Moran's I · LISA · FDR) | `spatial_stats.py` | ✅ 구현 | ✅ (PySAL 대조) |
+| 가장자리 효과 보정 (1.6km 버퍼 수집) | `scripts/fetch_osm_data.py` | ✅ 구현 | ✅ (버퍼 폭·타일·플래그) |
 | 시각화 (PNG/Folium/GeoJSON export) | `visualization.py` | ✅ 구현 | — |
 | **인터랙티브 대시보드** | `docs/dashboard/` | ✅ 구현 (도로망 거리 기준) | — |
 | OSM POI·보행망 수집 | `fetch_osm_data.py` | ✅ 구현 | 스키마 검증 |

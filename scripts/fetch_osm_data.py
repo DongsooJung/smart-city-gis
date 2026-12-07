@@ -28,6 +28,7 @@ parsing, retry and failover rules can be unit-tested without the network.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import itertools
@@ -35,6 +36,7 @@ import json
 import math
 import os
 import random
+import socket
 import subprocess
 import sys
 import tempfile
@@ -639,6 +641,27 @@ def extract_from_pbf(pbf: Path, bbox: str, work_dir: Path) -> tuple[ET.Element, 
     return root, {"bbox": bbox, "osmBaseTimestamp": timestamp, "osmium": version}
 
 
+@contextlib.contextmanager
+def _ipv4_only():
+    """Resolve hostnames to IPv4 addresses only, for the duration of the block.
+
+    GitHub runners intermittently have no IPv6 route: Geofabrik publishes AAAA
+    records and the download then fails with ``[Errno 101] Network is
+    unreachable`` on every attempt (2026-12-07, four attempts in a row on one
+    runner, while two other runners that day succeeded).
+    """
+    original = socket.getaddrinfo
+
+    def ipv4(host, port, family=0, *args, **kwargs):
+        return original(host, port, socket.AF_INET, *args, **kwargs)
+
+    socket.getaddrinfo = ipv4
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = original
+
+
 def download_with_retry(
     url: str,
     dest: Path,
@@ -654,8 +677,11 @@ def download_with_retry(
     retried: it means the file changed or was corrupted, not a flaky network.
     """
     for attempt in range(1, attempts + 1):
+        # 첫 시도는 시스템 기본(IPv6 우선 가능), 재시도는 IPv4로만 연결한다.
+        family = contextlib.nullcontext() if attempt == 1 else _ipv4_only()
         try:
-            receipt = download_extract(url, dest)
+            with family:
+                receipt = download_extract(url, dest)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             if attempt == attempts:
                 raise
@@ -664,7 +690,7 @@ def download_with_retry(
                   file=sys.stderr)
             sleep(delay)
         else:
-            return {**receipt, "attempt": attempt}
+            return {**receipt, "attempt": attempt, "ipv4Only": attempt > 1}
     raise AssertionError("unreachable")
 
 

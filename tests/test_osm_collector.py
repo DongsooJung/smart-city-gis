@@ -743,7 +743,7 @@ def test_geofabrik_download_retries_network_errors_then_succeeds():
     delays = []
     with patch.object(m, "download_extract", flaky):
         receipt = m.download_with_retry("https://x/k.pbf", Path("k.pbf"), sleep=delays.append)
-    assert receipt == {"endpoint": "https://x/k.pbf", "attempt": 3}
+    assert receipt == {"endpoint": "https://x/k.pbf", "attempt": 3, "ipv4Only": True}
     assert delays == [15.0, 30.0]
 
 
@@ -757,3 +757,21 @@ def test_geofabrik_checksum_mismatch_is_not_retried():
     with patch.object(m, "download_extract", corrupt), pytest.raises(ValueError):
         m.download_with_retry("https://x/k.pbf", Path("k.pbf"), sleep=lambda _: None)
     assert len(calls) == 1
+
+
+def test_retries_resolve_ipv4_only_and_restore_the_resolver():
+    import socket
+
+    families = []
+
+    def record(url, dest):
+        families.append({info[0] for info in socket.getaddrinfo("localhost", 80)})
+        if len(families) == 1:
+            raise urllib.error.URLError(OSError(101, "Network is unreachable"))
+        return {"endpoint": url}
+
+    original = socket.getaddrinfo
+    with patch.object(m, "download_extract", record):
+        m.download_with_retry("https://x/k.pbf", Path("k.pbf"), sleep=lambda _: None)
+    assert families[1] == {socket.AF_INET}
+    assert socket.getaddrinfo is original

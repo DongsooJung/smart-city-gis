@@ -727,3 +727,31 @@ def test_geofabrik_checksum_mismatch_keeps_previous_snapshot():
             assert m.main(["--raw-dir", str(folder / "raw")]) == 1
         assert not (folder / "out").exists()
         assert list((folder / "raw").glob("*.failure.json"))
+
+
+def test_geofabrik_download_retries_network_errors_then_succeeds():
+    calls = []
+
+    def flaky(url, dest):
+        calls.append(url)
+        if len(calls) < 3:
+            raise urllib.error.URLError(OSError(101, "Network is unreachable"))
+        return {"endpoint": url}
+
+    delays = []
+    with patch.object(m, "download_extract", flaky):
+        receipt = m.download_with_retry("https://x/k.pbf", Path("k.pbf"), sleep=delays.append)
+    assert receipt == {"endpoint": "https://x/k.pbf", "attempt": 3}
+    assert delays == [15.0, 30.0]
+
+
+def test_geofabrik_checksum_mismatch_is_not_retried():
+    calls = []
+
+    def corrupt(url, dest):
+        calls.append(url)
+        raise ValueError("Extract checksum mismatch")
+
+    with patch.object(m, "download_extract", corrupt), pytest.raises(ValueError):
+        m.download_with_retry("https://x/k.pbf", Path("k.pbf"), sleep=lambda _: None)
+    assert len(calls) == 1

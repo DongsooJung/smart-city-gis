@@ -639,11 +639,40 @@ def extract_from_pbf(pbf: Path, bbox: str, work_dir: Path) -> tuple[ET.Element, 
     return root, {"bbox": bbox, "osmBaseTimestamp": timestamp, "osmium": version}
 
 
+def download_with_retry(
+    url: str,
+    dest: Path,
+    *,
+    attempts: int = 4,
+    base_delay: float = 15.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict:
+    """``download_extract`` with backoff for connection-level failures.
+
+    2026-12-07: a runner got ``[Errno 101] Network is unreachable`` once, then
+    the same download succeeded on the next run. A checksum mismatch is not
+    retried: it means the file changed or was corrupted, not a flaky network.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            receipt = download_extract(url, dest)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == attempts:
+                raise
+            delay = base_delay * 2 ** (attempt - 1)
+            print(f"Download attempt {attempt} failed ({exc}); retrying in {delay:.0f}s",
+                  file=sys.stderr)
+            sleep(delay)
+        else:
+            return {**receipt, "attempt": attempt}
+    raise AssertionError("unreachable")
+
+
 def collect_from_geofabrik(raw_dir: Path, url: str = GEOFABRIK_URL) -> tuple[list, list]:
     """Download the extract once and cut the collection rectangle from it."""
     pbf = raw_dir / Path(urllib.parse.urlparse(url).path).name
     try:
-        receipt = download_extract(url, pbf)
+        receipt = download_with_retry(url, pbf)
         root, extract_receipt = extract_from_pbf(pbf, COLLECTION_BBOX, raw_dir)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         _write_failure(raw_dir, COLLECTION_BBOX, str(exc))

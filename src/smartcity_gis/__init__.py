@@ -33,6 +33,7 @@ from smartcity_gis.accessibility import (
     fifteen_min_city_score,
 )
 from smartcity_gis.api_clients import NSDIClient, VWorldClient
+from smartcity_gis.boundary import clip_inputs, distance_to_boundary
 from smartcity_gis.geometry import create_fishnet
 from smartcity_gis.spatial_stats import (
     MoranResult,
@@ -44,6 +45,8 @@ from smartcity_gis.spatial_stats import (
 from smartcity_gis.walkability import compute_walkability
 
 __all__ = [
+    "clip_inputs",
+    "distance_to_boundary",
     "AccessibilityAnalyzer",
     "MoranResult",
     "NSDIClient",

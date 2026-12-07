@@ -167,6 +167,8 @@ def test_border_ways_and_reverse_edges_are_deduplicated_without_changing_lengths
     assert len(result["edges"]) == 1
     # 0.001° 경도 차 @ 위도 37.49 ≈ 88m
     assert 80 < result["edges"][0][2] < 100
+    # 4번째 값은 OSM way ID: 버퍼 없는 수집을 재현할 때 쓴다
+    assert result["edges"][0][3] == 17
 
 
 def test_unknown_highway_types_are_not_walk_edges():

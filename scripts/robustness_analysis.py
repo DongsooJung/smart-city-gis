@@ -18,7 +18,6 @@ import sys
 from pathlib import Path
 
 import geopandas as gpd
-import networkx as nx
 import numpy as np
 from scipy.stats import spearmanr
 
@@ -35,6 +34,7 @@ from smartcity_gis import (  # noqa: E402
     global_moran,
     local_moran,
 )
+from smartcity_gis.boundary import clip_inputs, has_way_ids  # noqa: E402
 from smartcity_gis.geometry import METRIC_CRS  # noqa: E402
 from smartcity_gis.walkability import DECAY_DISTANCES  # noqa: E402
 
@@ -67,29 +67,6 @@ def aggregate_rank_agreement(fine: gpd.GeoDataFrame, coarse: gpd.GeoDataFrame) -
     joined = gpd.sjoin(points, coarse[["geometry"]], predicate="within")
     mean = joined.groupby("index_right")["walkability_score"].mean()
     return round(float(spearmanr(mean, coarse.loc[mean.index, "walkability_score"])[0]), 3)
-
-
-def _clip_inputs(pois, graph, area, *, keep_crossing_edges: bool = False):
-    """``area``(METRIC_CRS) 안의 시설과 도로만 남긴 입력.
-
-    ``keep_crossing_edges=False``: 안쪽 노드끼리의 간선만 남긴다(유도 부분그래프).
-    ``keep_crossing_edges=True``: 한쪽 끝이라도 안쪽인 간선을 남긴다. 버퍼 없던
-    수집기는 ``way(bbox)`` + ``(._;>;)``로 경계를 가로지르는 도로를 통째로 받았으므로,
-    경계를 넘는 첫 구간은 유지된다. 그 너머 구간은 간선만으로는 복원할 수 없다.
-    """
-    inside_pois = pois.loc[pois.to_crs(METRIC_CRS).within(area).to_numpy()]
-    ids = list(graph.nodes)
-    nodes = gpd.GeoSeries(
-        gpd.points_from_xy([graph.nodes[i]["x"] for i in ids], [graph.nodes[i]["y"] for i in ids]),
-        crs=4326,
-    ).to_crs(METRIC_CRS)
-    inside = {i for i, ok in zip(ids, nodes.within(area), strict=True) if ok}
-    if keep_crossing_edges:
-        edges = [(a, b) for a, b in graph.edges if a in inside or b in inside]
-        clipped = nx.Graph(graph.edge_subgraph(edges))
-        clipped.add_nodes_from((i, graph.nodes[i]) for i in inside)
-        return inside_pois, clipped
-    return inside_pois, nx.Graph(graph.subgraph(inside))
 
 
 def _bias_by_depth(full, cut, edge) -> dict:
@@ -127,7 +104,7 @@ def edge_experiment(boundary, pois, graph) -> dict:
     grid = grid.loc[grid.geometry.centroid.within(inner)].reset_index(drop=True)
 
     full = score(grid, pois, graph)
-    cut = score(grid, *_clip_inputs(pois, graph, inner))
+    cut = score(grid, *clip_inputs(pois, graph, inner, mode="induced"))
     result = _bias_by_depth(full, cut, inner.exterior)
     return {
         "truncation_m": REACH_M,
@@ -143,25 +120,30 @@ def context_buffer_effect(boundary, pois, graph, buffer_m: int) -> dict | None:
     격자를 (a) 버퍼 포함 입력과 (b) 연구 범위로 자른 입력으로 각각 점수화하고,
     (b) - (a)를 경계 거리별로 보고한다. 음수는 버퍼가 없던 이전 방식의 과소평가다.
 
-    (b)는 이전 수집기에 맞춰 시설은 연구 범위로 자르되 경계를 가로지르는 도로
-    간선은 남긴다(``keep_crossing_edges``). 유도 부분그래프로 자르면 도로를
-    인위적으로 끊어 버퍼 효과를 과대평가한다(Codex 리뷰, PR #15). 참고용으로
-    유도 부분그래프 결과도 ``induced_clipping``에 함께 남긴다.
+    (b)는 이전 수집기를 재현한다: 시설은 연구 범위로 자르고, 연구 범위와 만나는
+    도로(way)는 통째로 남긴다(``clip_inputs(mode="previous_collector")``). 도로망에
+    way ID가 없는 이전 스냅샷에서는 경계를 넘는 첫 간선까지만 남기는 근사로
+    대신한다. 참고로 두 근사(``crossing_edges``, ``induced``)도 함께 남긴다.
     """
     if not buffer_m or pois["in_study_area"].all():
         return None
     study = boundary.to_crs(METRIC_CRS).geometry.iloc[0]
     grid = create_fishnet(boundary, cell_size=125)
     full = score(grid, pois, graph)
-    previous = score(grid, *_clip_inputs(pois, graph, study, keep_crossing_edges=True))
-    induced = score(grid, *_clip_inputs(pois, graph, study))
-    return {
+    baseline = "previous_collector" if has_way_ids(graph) else "crossing_edges"
+    result = {
         "context_buffer_m": buffer_m,
         "context_pois": int((~pois["in_study_area"]).sum()),
-        "baseline": "study-rectangle POIs, road edges with at least one end inside",
-        **_bias_by_depth(full, previous, study.exterior),
-        "induced_clipping": _bias_by_depth(full, induced, study.exterior),
+        "baseline": baseline,
+        **_bias_by_depth(
+            full, score(grid, *clip_inputs(pois, graph, study, baseline)), study.exterior
+        ),
     }
+    for mode in ("crossing_edges", "induced"):
+        if mode != baseline:
+            cut = score(grid, *clip_inputs(pois, graph, study, mode))
+            result[mode] = _bias_by_depth(full, cut, study.exterior)
+    return result
 
 
 def main() -> dict:

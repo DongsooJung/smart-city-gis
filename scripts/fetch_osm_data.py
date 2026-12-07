@@ -790,6 +790,10 @@ def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
 def graph(payloads: Iterable[ET.Element]) -> dict:
     """Build an undirected walk graph from selected highway centrelines.
 
+    Each edge is ``[node_a, node_b, length_m, way_id]``. The way ID lets an
+    analysis rebuild what a narrower ``way(bbox)`` query would have returned
+    (``smartcity_gis.boundary``). A segment shared by two ways keeps the first.
+
     Edges are deduplicated on the unordered node pair so a way that appears in
     two adjacent bbox responses does not double an edge length. A way that
     references a node absent from the payload means a truncated response and is
@@ -830,7 +834,7 @@ def graph(payloads: Iterable[ET.Element]) -> dict:
             lon2, lat2 = nodes[b]
             length = _haversine_m(lon1, lat1, lon2, lat2)
             if round(length, 2) > 0:
-                edges.append([a, b, round(length, 2)])
+                edges.append([a, b, round(length, 2), way_id])
     used = {n for edge in edges for n in edge[:2]}
     return {
         "nodes": {str(k): v for k, v in nodes.items() if k in used},
@@ -870,7 +874,7 @@ def build_snapshot(
             "only POIs with in_study_area=true are counted or mapped. Distinct node IDs, "
             "not unique real-world facilities; ways/relations are not POIs."
         ),
-        "methodVersion": "osm-node-ids-buffered-v4",
+        "methodVersion": "osm-node-ids-buffered-v5",
         "comparability": (
             "Previous coordinate/category-deduplicated counts are not a comparable time series."
         ),

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+- `smartcity_gis.boundary`: `clip_inputs` rebuilds the inputs of a collection cut at
+  the study boundary from a buffered one, in three modes (`previous_collector`: whole
+  OSM ways that touch the area, as the unbuffered `way(bbox)` query returned them;
+  `crossing_edges`; `induced`), and `distance_to_boundary`.
+- Walk-graph edges carry their OSM way ID (`[a, b, length_m, way_id]`,
+  `methodVersion` `osm-node-ids-buffered-v5`), so `previous_collector` is exact.
+  Older three-element edges still load.
+- Dashboard **edge dependence**: each cell gets `distance_to_edge_m`, `buffer_gain`
+  (score with the buffer minus score with inputs cut at the boundary) and
+  `edge_rescued` (unscorable without the buffer). A toggle outlines cells that gain at
+  least 1 point or were rescued, and the cell popup shows both values. The same fields
+  are in `grid.csv`/`grid.geojson`, and counts are in `stats.json`.
+
 ### Changed
 - **Edge-effect correction.** `scripts/fetch_osm_data.py` now collects POIs and the
   walk graph 1,600 m beyond the study rectangle on every side (`CONTEXT_BUFFER_M`,

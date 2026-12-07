@@ -28,6 +28,7 @@ parsing, retry and failover rules can be unit-tested without the network.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import itertools
@@ -35,6 +36,7 @@ import json
 import math
 import os
 import random
+import socket
 import subprocess
 import sys
 import tempfile
@@ -639,6 +641,27 @@ def extract_from_pbf(pbf: Path, bbox: str, work_dir: Path) -> tuple[ET.Element, 
     return root, {"bbox": bbox, "osmBaseTimestamp": timestamp, "osmium": version}
 
 
+@contextlib.contextmanager
+def _ipv4_only():
+    """Resolve hostnames to IPv4 addresses only, for the duration of the block.
+
+    GitHub runners intermittently have no IPv6 route: Geofabrik publishes AAAA
+    records and the download then fails with ``[Errno 101] Network is
+    unreachable`` on every attempt (2026-12-07, four attempts in a row on one
+    runner, while two other runners that day succeeded).
+    """
+    original = socket.getaddrinfo
+
+    def ipv4(host, port, family=0, *args, **kwargs):
+        return original(host, port, socket.AF_INET, *args, **kwargs)
+
+    socket.getaddrinfo = ipv4
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = original
+
+
 def download_with_retry(
     url: str,
     dest: Path,
@@ -654,8 +677,11 @@ def download_with_retry(
     retried: it means the file changed or was corrupted, not a flaky network.
     """
     for attempt in range(1, attempts + 1):
+        # 첫 시도는 시스템 기본(IPv6 우선 가능), 재시도는 IPv4로만 연결한다.
+        family = contextlib.nullcontext() if attempt == 1 else _ipv4_only()
         try:
-            receipt = download_extract(url, dest)
+            with family:
+                receipt = download_extract(url, dest)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             if attempt == attempts:
                 raise
@@ -664,7 +690,7 @@ def download_with_retry(
                   file=sys.stderr)
             sleep(delay)
         else:
-            return {**receipt, "attempt": attempt}
+            return {**receipt, "attempt": attempt, "ipv4Only": attempt > 1}
     raise AssertionError("unreachable")
 
 
@@ -790,6 +816,12 @@ def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
 def graph(payloads: Iterable[ET.Element]) -> dict:
     """Build an undirected walk graph from selected highway centrelines.
 
+    Each edge is ``[node_a, node_b, length_m, [way_id, ...]]``: every way that
+    contains the segment. The way IDs let an analysis rebuild what a narrower
+    ``way(bbox)`` query would have returned (``smartcity_gis.boundary``); a
+    segment shared by two ways belongs to both, because collecting either way
+    would have returned it.
+
     Edges are deduplicated on the unordered node pair so a way that appears in
     two adjacent bbox responses does not double an edge length. A way that
     references a node absent from the payload means a truncated response and is
@@ -815,7 +847,7 @@ def graph(payloads: Iterable[ET.Element]) -> dict:
             ways[key] = refs
 
     edges: list[list] = []
-    seen_edges: set[tuple[int, int]] = set()
+    seen_edges: dict[tuple[int, int], list] = {}
     for way_id, refs in ways.items():
         for a, b in itertools.pairwise(refs):
             if a not in nodes or b not in nodes:
@@ -824,13 +856,17 @@ def graph(payloads: Iterable[ET.Element]) -> dict:
                 )
             key = (min(a, b), max(a, b))
             if key in seen_edges:
+                members = seen_edges[key][3]
+                if way_id not in members:
+                    members.append(way_id)
                 continue
-            seen_edges.add(key)
             lon1, lat1 = nodes[a]
             lon2, lat2 = nodes[b]
             length = _haversine_m(lon1, lat1, lon2, lat2)
+            edge = [a, b, round(length, 2), [way_id]]
+            seen_edges[key] = edge
             if round(length, 2) > 0:
-                edges.append([a, b, round(length, 2)])
+                edges.append(edge)
     used = {n for edge in edges for n in edge[:2]}
     return {
         "nodes": {str(k): v for k, v in nodes.items() if k in used},
@@ -870,7 +906,7 @@ def build_snapshot(
             "only POIs with in_study_area=true are counted or mapped. Distinct node IDs, "
             "not unique real-world facilities; ways/relations are not POIs."
         ),
-        "methodVersion": "osm-node-ids-buffered-v4",
+        "methodVersion": "osm-node-ids-buffered-v6",
         "comparability": (
             "Previous coordinate/category-deduplicated counts are not a comparable time series."
         ),

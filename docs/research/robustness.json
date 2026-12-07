@@ -1,5 +1,5 @@
 {
-  "source_fetched_at": "2026-12-07T12:38:12.256999+00:00",
+  "source_fetched_at": "2026-12-07T14:21:40.563228+00:00",
   "seed": 20261207,
   "baseline": {
     "cell_m": 250,
@@ -107,33 +107,60 @@
   "context_buffer": {
     "context_buffer_m": 1600,
     "context_pois": 8625,
-    "baseline": "study-rectangle POIs, road edges with at least one end inside",
-    "cells": 1462,
-    "mean_bias": -0.85,
+    "baseline": "previous_collector",
+    "cells": 1485,
+    "mean_bias": -0.89,
     "by_distance": [
       {
         "distance_to_edge_m": "0-200",
-        "cells": 251,
-        "mean_reference": 41.79,
+        "cells": 266,
+        "mean_reference": 40.52,
         "mean_bias": -4.1,
         "worst_bias": -48.43
       },
       {
         "distance_to_edge_m": "200-400",
-        "cells": 182,
-        "mean_reference": 40.81,
-        "mean_bias": -0.79,
+        "cells": 188,
+        "mean_reference": 39.82,
+        "mean_bias": -0.86,
         "worst_bias": -5.24
       },
       {
         "distance_to_edge_m": "400+",
-        "cells": 1029,
-        "mean_reference": 46.05,
+        "cells": 1031,
+        "mean_reference": 45.98,
         "mean_bias": -0.07,
         "worst_bias": -2.52
       }
     ],
-    "induced_clipping": {
+    "crossing_edges": {
+      "cells": 1462,
+      "mean_bias": -0.85,
+      "by_distance": [
+        {
+          "distance_to_edge_m": "0-200",
+          "cells": 251,
+          "mean_reference": 41.79,
+          "mean_bias": -4.1,
+          "worst_bias": -48.43
+        },
+        {
+          "distance_to_edge_m": "200-400",
+          "cells": 182,
+          "mean_reference": 40.81,
+          "mean_bias": -0.79,
+          "worst_bias": -5.24
+        },
+        {
+          "distance_to_edge_m": "400+",
+          "cells": 1029,
+          "mean_reference": 46.05,
+          "mean_bias": -0.07,
+          "worst_bias": -2.52
+        }
+      ]
+    },
+    "induced": {
       "cells": 1461,
       "mean_bias": -0.87,
       "by_distance": [

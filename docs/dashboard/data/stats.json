@@ -20,6 +20,13 @@
     "school": 19,
     "library": 14
   },
+  "edge_dependence": {
+    "baseline": "previous_collector",
+    "threshold_points": 1.0,
+    "cells_dependent": 75,
+    "cells_rescued": 6,
+    "max_gain": 36.2
+  },
   "hist": [
     14,
     21,

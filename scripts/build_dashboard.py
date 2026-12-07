@@ -38,8 +38,19 @@ from smartcity_gis import (  # noqa: E402
     fifteen_min_city_score,
 )
 from smartcity_gis.accessibility import AccessibilityAnalyzer  # noqa: E402
+from smartcity_gis.boundary import clip_inputs, distance_to_boundary, has_way_ids  # noqa: E402
+from smartcity_gis.geometry import METRIC_CRS  # noqa: E402
 
 WGS84 = 4326
+
+#: 이 점수 이상 오른 셀을 "경계 밖 자료에 의존"으로 표시한다. 표시 점수의 반올림(0.1)보다
+#: 충분히 크고, 감쇠함수 선택에 따른 순위 변동보다 작은 변화는 가리지 않도록 1점으로 둔다.
+EDGE_GAIN_THRESHOLD = 1.0
+
+GRID_COLUMNS = [
+    "cell_id", "walkability_score", "score_15min", "network_isolated",
+    "distance_to_edge_m", "buffer_gain", "edge_rescued", "geometry",
+]
 
 # 강남구 핵심부 대략 경계 (경위도)
 BBOX = (127.020, 37.480, 127.080, 37.520)
@@ -66,7 +77,11 @@ def make_street_graph() -> nx.Graph:
     payload = json.loads((ROOT / "data" / "actual" / "gangnam_walk_graph.json").read_text())
     graph = nx.Graph()
     for node, (lon, lat) in payload["nodes"].items(): graph.add_node(int(node), x=lon, y=lat)
-    for a, b, length in payload["edges"]: graph.add_edge(a, b, length=length)
+    for a, b, length, *rest in payload["edges"]:
+        # 4번째 값: 이 구간을 포함하는 OSM way ID 목록(v6). v5는 단일 ID, 이전 스냅샷은 없음.
+        ways = rest[0] if rest else None
+        graph.add_edge(a, b, length=length,
+                       ways=tuple(ways) if isinstance(ways, list) else (ways,) if ways is not None else ())
     return graph
 
 
@@ -106,6 +121,24 @@ def build():
         scored = w.to_numpy(dtype=float)[~isolated]
         mean_by_year[y] = round(float(scored.mean()), 1) if len(scored) else 0.0
 
+    # ---- 경계 의존도: 연구 범위 밖 시설·도로가 각 셀 점수에 더한 몫 ----
+    study_area = boundary.to_crs(METRIC_CRS).geometry.iloc[0]
+    edge_dist = np.round(distance_to_boundary(grid, study_area), 0)
+    buffer_gain = [None] * len(grid)
+    rescued = np.zeros(len(grid), dtype=bool)
+    edge_baseline = None
+    if context_buffer_m and len(study_pois) < len(pois):
+        edge_baseline = "previous_collector" if has_way_ids(graph) else "crossing_edges"
+        # 버퍼 없이 수집했다면 나왔을 점수(이전 수집기 재현)와 비교한다.
+        cut_pois, cut_graph = clip_inputs(pois, graph, study_area, edge_baseline)
+        before = compute_walkability(grid, cut_pois, network=cut_graph, decay="exponential")
+        before_iso = before["_network_isolated"].to_numpy(dtype=bool)
+        rescued = before_iso & ~isolated          # 버퍼 도로 덕분에 새로 산출된 셀
+        now_scores = walk_by_year[YEARS[-1]]
+        for i, then in enumerate(before["walkability_score"].to_numpy(dtype=float)):
+            if not isolated[i] and not before_iso[i]:
+                buffer_gain[i] = round(float(now_scores[i]) - float(then), 1)
+
     # 최신연도(2026)를 기준 레이어로
     latest = YEARS[-1]
     walk = grid.copy()
@@ -113,6 +146,9 @@ def build():
     walk["score_15min"] = s15_by_year[latest]
     walk["network_isolated"] = isolated
     walk["cell_id"] = grid["cell_id"].values
+    walk["distance_to_edge_m"] = edge_dist
+    walk["buffer_gain"] = buffer_gain
+    walk["edge_rescued"] = rescued
 
     # ---- 등시선 (강남역, get_isochrone) ----
     analyzer = AccessibilityAnalyzer(graph)
@@ -122,14 +158,14 @@ def build():
     # ---- 실제 OSM 분석 결과 저장 ----
     boundary.to_file(data_dir / "gangnam_boundary.geojson", driver="GeoJSON")
     pois.to_file(data_dir / "gangnam_pois.geojson", driver="GeoJSON")
-    walk[["cell_id", "walkability_score", "score_15min", "network_isolated", "geometry"]].to_file(
+    walk[GRID_COLUMNS].to_file(
         data_dir / "gangnam_grid_scores.geojson", driver="GeoJSON"
     )
     iso.isochrones.to_file(data_dir / "gangnam_isochrone_gangnam_stn.geojson", driver="GeoJSON")
 
     # ---- 대시보드 JSON ----
     grid_geo = json.loads(
-        walk[["cell_id", "walkability_score", "score_15min", "network_isolated", "geometry"]].to_crs(WGS84).to_json()
+        walk[GRID_COLUMNS].to_crs(WGS84).to_json()
     )
     pois_geo = json.loads(study_pois.drop(columns='in_study_area').to_crs(WGS84).to_json())
 
@@ -150,6 +186,13 @@ def build():
         "score15_mean": round(float(np.mean(s15)), 2),
         "pct_15min_ok": round(float(np.mean(s15 >= 4) * 100), 1),
         "cat_counts": study_pois["category"].value_counts().to_dict(),
+        "edge_dependence": {
+            "baseline": edge_baseline,
+            "threshold_points": EDGE_GAIN_THRESHOLD,
+            "cells_dependent": int(sum(g is not None and g >= EDGE_GAIN_THRESHOLD for g in buffer_gain)),
+            "cells_rescued": int(rescued.sum()),
+            "max_gain": max((g for g in buffer_gain if g is not None), default=None),
+        },
         "hist": np.histogram(ws, bins=[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100])[0].tolist(),
         "graph": {
             "nodes": int(graph.number_of_nodes()),
@@ -170,16 +213,16 @@ def build():
                f"이 버퍼 안의 POI {stats['n_context_pois']}개는 점수 계산에만 쓰고 지도·집계에서는 뺐습니다."
                if context_buffer_m else '분석 경계 밖 POI 누락에 따른 가장자리 효과가 있습니다.')
     metadata={**source_metadata,'builtAt':built_at,'observationDate':None,
-              'analysis':{'gridMeters':250,'distanceCrs':'EPSG:5186','coordinateCrs':'EPSG:4326','scoreDistance':'Network shortest-path walking distance on the selected highway graph (undirected)','networkBudgetMeters15MinuteScore':1125,'assumedSpeedKmh':4.5,'meanWeighting':'unweighted cells with a usable network route; road-network isolated cells are excluded from aggregates','isochrone':'undirected selected-highway graph, reachable-node convex hull','networkComponents':stats['graph']['components'],'networkLargestComponentNodes':stats['graph']['largest_component_nodes'],'networkLargestComponentSharePct':stats['graph']['largest_component_share_pct'],'isolatedCellsExcluded':int(isolated.sum()),'scoredCells':int(scored_mask.sum()),'contextBufferMeters':context_buffer_m,'contextPois':stats['n_context_pois']},
+              'analysis':{'gridMeters':250,'distanceCrs':'EPSG:5186','coordinateCrs':'EPSG:4326','scoreDistance':'Network shortest-path walking distance on the selected highway graph (undirected)','networkBudgetMeters15MinuteScore':1125,'assumedSpeedKmh':4.5,'meanWeighting':'unweighted cells with a usable network route; road-network isolated cells are excluded from aggregates','isochrone':'undirected selected-highway graph, reachable-node convex hull','networkComponents':stats['graph']['components'],'networkLargestComponentNodes':stats['graph']['largest_component_nodes'],'networkLargestComponentSharePct':stats['graph']['largest_component_share_pct'],'isolatedCellsExcluded':int(isolated.sum()),'scoredCells':int(scored_mask.sum()),'contextBufferMeters':context_buffer_m,'contextPois':stats['n_context_pois'],'edgeDependence':'buffer_gain = walkability with the context buffer minus walkability with inputs cut as the unbuffered collector cut them ('+str(edge_baseline)+'); null where either is unscorable. edge_rescued = unscorable without the buffer, scorable with it.'},
               'limitations':['강남역 일대 직사각형이며 강남구 행정경계가 아닙니다.','OSM 태그가 있는 노드만 사용하며 시설 전수·way/relation 시설·현장 영업 여부는 미확인입니다.','보행성·6개 생활분류 점수는 선택 도로망의 최단경로 거리(무방향) 기준입니다. 15분은 4.5km/h로 환산한 1125m 보행 예산 가정이며 실제 도보시간 검증값이 아닙니다.',frag_note,'등시선은 선택 도로망 도달노드의 볼록껍질 근사입니다. 보행 통행권·횡단·출입구 연결을 전수 검증하지 않았습니다.',edge_note,'POI 식별·범위와 도로 중복 제거가 달라 이전 저장본과 증가율·시계열 비교를 하지 않습니다.']}
     public_data=dash_dir/'data';public_data.mkdir(exist_ok=True)
     for name,obj in [('metadata.json',metadata),('stats.json',stats),('grid.geojson',grid_geo),('pois.geojson',pois_geo),('isochrones.geojson',iso_geo)]:
         (public_data/name).write_text(json.dumps(obj,ensure_ascii=False,indent=2 if name in ['metadata.json','stats.json'] else None)+'\n',encoding='utf8')
     shutil.copyfile(data_dir/'gangnam_walk_graph.json',public_data/'walk-graph.json')
     with (public_data/'grid.csv').open('w',newline='',encoding='utf8') as file:
-        writer=csv.writer(file);writer.writerow(['cell_id','walkability_score','score_15min','network_isolated','source_collected_at','file_generated_at','metric_basis'])
+        writer=csv.writer(file);writer.writerow(['cell_id','walkability_score','score_15min','network_isolated','distance_to_edge_m','buffer_gain','edge_rescued','source_collected_at','file_generated_at','metric_basis'])
         for row in grid_geo['features']:
-            props=row['properties'];writer.writerow([props['cell_id'],props['walkability_score'],props['score_15min'],str(bool(props['network_isolated'])).lower(),source_metadata['fetchedAt'],built_at,'network_shortest_path_osm_tagged_nodes'])
+            props=row['properties'];writer.writerow([props['cell_id'],props['walkability_score'],props['score_15min'],str(bool(props['network_isolated'])).lower(),props['distance_to_edge_m'],'' if props['buffer_gain'] is None else props['buffer_gain'],str(bool(props['edge_rescued'])).lower(),source_metadata['fetchedAt'],built_at,'network_shortest_path_osm_tagged_nodes'])
 
     html = HTML_TEMPLATE
     repl = {
@@ -289,12 +332,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <h3 id="source-title">자료 기준·계산 범위</h3>
       <p id="source-dates"></p><p id="source-database"></p>
       <p>강남역 주변 직사각형(동경127.020~127.080·북위37.480~37.520)입니다. 강남구 행정경계가 아닙니다. OSM에 태그가 있는 노드만 세며 시설 전수나 실제 영업 여부를 뜻하지 않습니다.</p>
-      <p>보행성·생활 접근 점수는 선택 도로망의 최단경로 거리 기준입니다. 15분은 속도4.5km/h·1125m 보행 예산 가정이며 실제 도보시간을 검증한 값이 아닙니다. 경계 밖 POI 누락의 영향과 원자료 갱신 지연이 있습니다.</p>
+      <p>보행성·생활 접근 점수는 선택 도로망의 최단경로 거리 기준입니다. 15분은 속도4.5km/h·1125m 보행 예산 가정이며 실제 도보시간을 검증한 값이 아닙니다. 연구 범위 밖 1,600m까지의 시설·도로를 목적지로 함께 써 가장자리 편향을 줄였습니다(아래 "경계 의존도" 참고). 원자료 갱신 지연은 있을 수 있습니다.</p>
       <p id="frag-note"></p>
       <p>등시선은 선택 도로망 도달노드의 볼록껍질 근사입니다. 통행권·횡단·출입구 연결은 미확인입니다. 이전 저장본과 수집 범위·중복 제거 방식이 달라 증가율로 비교하지 않습니다.</p>
       <div class="downloads"><a href="data/metadata.json" download>출처·수집시각 JSON</a><a href="data/grid.csv" download>격자 CSV</a><a href="data/grid.geojson" download>격자 GeoJSON</a><a href="data/pois.geojson" download>POI 노드</a><a href="data/walk-graph.json" download>도로망</a><a href="data/isochrones.geojson" download>근사권</a><a href="data/stats.json" download>요약 JSON</a></div>
       <p><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors · ODbL</a></p>
     </section>
+
+    <div class="card" id="edgeCard">
+      <h3>경계 의존도</h3>
+      <button id="edgeBtn" class="btn" onclick="toggleEdge()">연구 범위 밖 자료에 기댄 셀 표시</button>
+      <p class="muted" id="edgeNote" style="margin:8px 0 0"></p>
+    </div>
 
     <div class="card">
       <h3>선택 도로망 근사 도달권</h3>
@@ -380,7 +429,7 @@ const gridLayer = L.geoJSON(GRID,{
     l.on('click',()=>{const i=f.properties.cell_id;
       const body = isIso(f.properties)
         ? '보행성: <b>산출 불가</b><br>도로망 거리 생활 접근: <b>산출 불가</b><br><span style="color:#8fa0b0">도로망이 단절된 조각이라 거리 점수를 계산할 수 없는 셀입니다.</span>'
-        : `보행성: <b>${walkVal(i)}</b>/100<br>도로망 거리 생활 접근: <b>${s15Val(i)}</b>/6`;
+        : `보행성: <b>${walkVal(i)}</b>/100<br>도로망 거리 생활 접근: <b>${s15Val(i)}</b>/6${edgeLine(f.properties)}`;
       l.bindPopup(`<b>셀 #${i}</b> · ${META.fetchedAt.slice(0,10)} 수집<br>${body}`).openPopup();});
     l.on('mouseover',()=>l.setStyle({weight:1.6,color:'#fff'}));
     l.on('mouseout',()=>l.setStyle(cellStyle(f)));
@@ -416,6 +465,30 @@ POIS.features.forEach(f=>{
 });
 
 function restyleGrid(){ gridLayer.setStyle(cellStyle); }
+
+// ---- 경계 의존도 레이어 ----
+const EDGE = STATS.edge_dependence || {};
+function edgeLine(p){
+  const d=`<br><span style="color:#8fa0b0">연구 경계까지 ${Math.round(p.distance_to_edge_m)}m`;
+  if(p.edge_rescued) return d+' · 경계 밖 도로 덕분에 산출된 셀</span>';
+  if(p.buffer_gain===null||p.buffer_gain===undefined) return d+'</span>';
+  return d+` · 경계 밖 자료 기여 ${p.buffer_gain>=0?'+':''}${p.buffer_gain}점</span>`;
+}
+function edgeDependent(p){ return p.edge_rescued || (p.buffer_gain!==null && p.buffer_gain>=EDGE.threshold_points); }
+const edgeLayer = L.geoJSON({type:'FeatureCollection',features:GRID.features.filter(f=>edgeDependent(f.properties))},{
+  style:f=>({fill:false,color:'#f97316',weight:f.properties.edge_rescued?2.6:Math.min(2.6,0.8+f.properties.buffer_gain/5),dashArray:f.properties.edge_rescued?'4,3':null}),
+  interactive:false
+});
+let edgeOn=false;
+function toggleEdge(){
+  edgeOn=!edgeOn; const btn=document.getElementById('edgeBtn');
+  if(edgeOn){ edgeLayer.addTo(map); btn.classList.add('on'); } else { map.removeLayer(edgeLayer); btn.classList.remove('on'); }
+}
+function renderEdgeNote(){
+  const el=document.getElementById('edgeNote');
+  if(!EDGE.baseline){ document.getElementById('edgeCard').style.display='none'; return; }
+  el.textContent=`연구 범위 밖 ${Number(META.analysis.contextBufferMeters).toLocaleString()}m의 시설·도로를 넣어 점수가 ${EDGE.threshold_points}점 이상 오른 셀 ${EDGE.cells_dependent}개(최대 +${EDGE.max_gain}점)와, 경계 밖 도로 덕분에 처음 산출된 셀 ${EDGE.cells_rescued}개(점선)를 주황 테두리로 표시합니다. 이 셀들의 점수는 경계 밖 OSM 자료의 완전성에 더 기대므로 해석에 유의하세요.`;
+}
 
 function setMode(m){
   mode=m;
@@ -481,7 +554,7 @@ function togglePoi(cb){const cat=cb.dataset.cat; if(cb.checked) poiLayers[cat].a
 document.getElementById('source-dates').textContent='수집 완료(UTC) '+META.fetchedAt+' · 계산 파일 생성(UTC) '+META.builtAt+' · 현장 관측일 미확인';
 document.getElementById('source-database').textContent='원자료 DB 기준(UTC): '+([...new Set((META.sourceResponses||[]).map(r=>r.osmBaseTimestamp))].join(' / ')||'이전 수집본 미기록')+' · 응답들의 수집 단면이며 동시 관측 전수조사가 아닙니다.';
 document.getElementById('frag-note').textContent='선택 도로망은 연결 컴포넌트 '+(META.analysis.networkComponents)+'개로 나뉘며 노드의 '+META.analysis.networkLargestComponentSharePct+'%만 최대 연결 요소에 속합니다. 시설이 하나도 없는 단절 조각의 셀 '+(META.analysis.isolatedCellsExcluded||0)+'개는 거리 점수를 산출할 수 없어 0점으로 두고 통계에서 제외했습니다(지도 회색 점선).';
-renderLegend(); renderIsoLegend(); renderStats(); renderHist(); renderPoiToggles(); refreshYear();
+renderLegend(); renderIsoLegend(); renderEdgeNote(); renderStats(); renderHist(); renderPoiToggles(); refreshYear();
 map.fitBounds(gridLayer.getBounds(),{padding:[20,20]});
 </script>
 </body>

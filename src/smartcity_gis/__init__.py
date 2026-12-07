@@ -34,14 +34,26 @@ from smartcity_gis.accessibility import (
 )
 from smartcity_gis.api_clients import NSDIClient, VWorldClient
 from smartcity_gis.geometry import create_fishnet
+from smartcity_gis.spatial_stats import (
+    MoranResult,
+    benjamini_hochberg,
+    contiguity_weights,
+    global_moran,
+    local_moran,
+)
 from smartcity_gis.walkability import compute_walkability
 
 __all__ = [
     "AccessibilityAnalyzer",
+    "MoranResult",
     "NSDIClient",
     "NetworkDistanceCalculator",
     "VWorldClient",
+    "benjamini_hochberg",
     "compute_walkability",
+    "contiguity_weights",
     "create_fishnet",
     "fifteen_min_city_score",
+    "global_moran",
+    "local_moran",
 ]

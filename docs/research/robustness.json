@@ -1,0 +1,107 @@
+{
+  "source_fetched_at": "2026-10-31T06:26:37.224515+00:00",
+  "seed": 20261207,
+  "baseline": {
+    "cell_m": 250,
+    "decay": "exponential",
+    "cells": 380,
+    "mean": 43.08,
+    "sd": 15.61,
+    "moran_i": 0.549,
+    "moran_p": 0.001
+  },
+  "lisa": {
+    "permutations": 9999,
+    "significant_p05_uncorrected": 131,
+    "significant_fdr05": 67,
+    "clusters": {
+      "ns": 313,
+      "HH": 34,
+      "LL": 31,
+      "LH": 1,
+      "HL": 1
+    }
+  },
+  "cell_size": {
+    "125": {
+      "cells": 1487,
+      "mean": 43.28,
+      "sd": 15.3,
+      "moran_i": 0.73,
+      "moran_p": 0.001
+    },
+    "250": {
+      "cells": 380,
+      "mean": 43.08,
+      "sd": 15.61,
+      "moran_i": 0.549,
+      "moran_p": 0.001
+    },
+    "500": {
+      "cells": 95,
+      "mean": 42.37,
+      "sd": 15.97,
+      "moran_i": 0.348,
+      "moran_p": 0.001
+    }
+  },
+  "cell_size_rank_agreement": {
+    "125_to_250": 0.909,
+    "250_to_500": 0.878
+  },
+  "decay": {
+    "exponential": {
+      "cells": 380,
+      "mean": 43.08,
+      "sd": 15.61,
+      "moran_i": 0.549,
+      "moran_p": 0.001,
+      "spearman_vs_exponential": 1.0
+    },
+    "gaussian": {
+      "cells": 380,
+      "mean": 36.04,
+      "sd": 19.21,
+      "moran_i": 0.486,
+      "moran_p": 0.001,
+      "spearman_vs_exponential": 0.982
+    },
+    "linear": {
+      "cells": 380,
+      "mean": 30.33,
+      "sd": 17.85,
+      "moran_i": 0.46,
+      "moran_p": 0.001,
+      "spearman_vs_exponential": 0.977
+    }
+  },
+  "edge_effect": {
+    "truncation_m": 1600,
+    "cells": 168,
+    "cells_dropped_as_isolated": 2,
+    "mean_bias": -3.06,
+    "by_distance": [
+      {
+        "distance_to_edge_m": "0-200",
+        "cells": 90,
+        "mean_reference": 50.52,
+        "mean_bias": -4.83,
+        "worst_bias": -37.63
+      },
+      {
+        "distance_to_edge_m": "200-400",
+        "cells": 34,
+        "mean_reference": 54.26,
+        "mean_bias": -1.41,
+        "worst_bias": -3.72
+      },
+      {
+        "distance_to_edge_m": "400+",
+        "cells": 44,
+        "mean_reference": 50.49,
+        "mean_bias": -0.71,
+        "worst_bias": -1.89
+      }
+    ]
+  }
+}

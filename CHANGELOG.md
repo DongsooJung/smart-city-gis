@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Added
+- `robustness_analysis.py` reports `lisa_edge_sensitivity`: LISA clusters rerun
+  without the 81 edge-dependent cells and on the pre-buffer scores, with cluster
+  transitions and, for cells that lose significance, whether their permutation p-value
+  rose or only the Benjamini-Hochberg cutoff moved (`docs/research/robustness.md` §6).
+- `smartcity_gis.boundary`: `clip_inputs` rebuilds the inputs of a collection cut at
+  the study boundary from a buffered one, in three modes (`previous_collector`: whole
+  OSM ways that touch the area, as the unbuffered `way(bbox)` query returned them;
+  `crossing_edges`; `induced`), and `distance_to_boundary`.
+- Walk-graph edges carry the IDs of every OSM way that contains them
+  (`[a, b, length_m, [way_id, ...]]`, `methodVersion` `osm-node-ids-buffered-v6`), so
+  `previous_collector` is exact: a segment shared by two ways is kept when either way
+  touches the study area. Older edges without way IDs still load.
+- Dashboard **edge dependence**: each cell gets `distance_to_edge_m`, `buffer_gain`
+  (score with the buffer minus score with inputs cut at the boundary) and
+  `edge_rescued` (unscorable without the buffer). A toggle outlines cells that gain at
+  least 1 point or were rescued, and the cell popup shows both values. The same fields
+  are in `grid.csv`/`grid.geojson`, and counts are in `stats.json`.
+
 ### Changed
 - **Edge-effect correction.** `scripts/fetch_osm_data.py` now collects POIs and the
   walk graph 1,600 m beyond the study rectangle on every side (`CONTEXT_BUFFER_M`,

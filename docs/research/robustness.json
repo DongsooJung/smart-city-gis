@@ -1,5 +1,5 @@
 {
-  "source_fetched_at": "2026-12-07T12:23:40.725654+00:00",
+  "source_fetched_at": "2026-12-07T14:21:40.563228+00:00",
   "seed": 20261207,
   "baseline": {
     "cell_m": 250,
@@ -107,30 +107,202 @@
   "context_buffer": {
     "context_buffer_m": 1600,
     "context_pois": 8625,
-    "cells": 1461,
-    "mean_bias": -0.87,
+    "baseline": "previous_collector",
+    "cells": 1485,
+    "mean_bias": -0.89,
     "by_distance": [
       {
         "distance_to_edge_m": "0-200",
-        "cells": 250,
-        "mean_reference": 41.74,
-        "mean_bias": -4.25,
-        "worst_bias": -43.77
+        "cells": 266,
+        "mean_reference": 40.52,
+        "mean_bias": -4.1,
+        "worst_bias": -48.43
       },
       {
         "distance_to_edge_m": "200-400",
-        "cells": 182,
-        "mean_reference": 40.81,
-        "mean_bias": -0.79,
+        "cells": 188,
+        "mean_reference": 39.82,
+        "mean_bias": -0.86,
         "worst_bias": -5.24
       },
       {
         "distance_to_edge_m": "400+",
-        "cells": 1029,
-        "mean_reference": 46.05,
+        "cells": 1031,
+        "mean_reference": 45.98,
         "mean_bias": -0.07,
         "worst_bias": -2.52
       }
-    ]
+    ],
+    "crossing_edges": {
+      "cells": 1462,
+      "mean_bias": -0.85,
+      "by_distance": [
+        {
+          "distance_to_edge_m": "0-200",
+          "cells": 251,
+          "mean_reference": 41.79,
+          "mean_bias": -4.1,
+          "worst_bias": -48.43
+        },
+        {
+          "distance_to_edge_m": "200-400",
+          "cells": 182,
+          "mean_reference": 40.81,
+          "mean_bias": -0.79,
+          "worst_bias": -5.24
+        },
+        {
+          "distance_to_edge_m": "400+",
+          "cells": 1029,
+          "mean_reference": 46.05,
+          "mean_bias": -0.07,
+          "worst_bias": -2.52
+        }
+      ]
+    },
+    "induced": {
+      "cells": 1461,
+      "mean_bias": -0.87,
+      "by_distance": [
+        {
+          "distance_to_edge_m": "0-200",
+          "cells": 250,
+          "mean_reference": 41.74,
+          "mean_bias": -4.25,
+          "worst_bias": -43.77
+        },
+        {
+          "distance_to_edge_m": "200-400",
+          "cells": 182,
+          "mean_reference": 40.81,
+          "mean_bias": -0.79,
+          "worst_bias": -5.24
+        },
+        {
+          "distance_to_edge_m": "400+",
+          "cells": 1029,
+          "mean_reference": 46.05,
+          "mean_bias": -0.07,
+          "worst_bias": -2.52
+        }
+      ]
+    }
+  },
+  "lisa_edge_sensitivity": {
+    "baseline": "previous_collector",
+    "threshold_points": 1.0,
+    "dependent_cells": 81,
+    "all_cells": {
+      "cells": 386,
+      "clusters": {
+        "ns": 330,
+        "HH": 27,
+        "LL": 27,
+        "LH": 1,
+        "HL": 1
+      },
+      "significant_on_dependent_cells": 15,
+      "clusters_on_dependent_cells": {
+        "LL": 12,
+        "HH": 3
+      }
+    },
+    "without_dependent_cells": {
+      "cells": 305,
+      "clusters": {
+        "ns": 283,
+        "LL": 15,
+        "HH": 6,
+        "HL": 1
+      },
+      "vs_all_cells": {
+        "common_cells": 305,
+        "agreement": 0.918,
+        "transitions": {
+          "HH→ns": 18,
+          "LL→ns": 3,
+          "ns→LL": 3,
+          "LH→ns": 1
+        }
+      },
+      "lost_significance": {
+        "cells": 22,
+        "full_analysis_p_cutoff": 0.0064,
+        "p_still_below_full_cutoff": 10,
+        "p_rose_above_full_cutoff": 12,
+        "p_before": [
+          0.0002,
+          0.0006,
+          0.0006,
+          0.0022,
+          0.0022,
+          0.0024,
+          0.0026,
+          0.003,
+          0.003,
+          0.003,
+          0.0034,
+          0.0034,
+          0.0036,
+          0.0038,
+          0.004,
+          0.004,
+          0.0042,
+          0.0044,
+          0.0046,
+          0.0064,
+          0.0064,
+          0.0064
+        ],
+        "p_after": [
+          0.0038,
+          0.0044,
+          0.005,
+          0.0052,
+          0.0052,
+          0.0056,
+          0.006,
+          0.0064,
+          0.0064,
+          0.0064,
+          0.0068,
+          0.007,
+          0.0094,
+          0.0098,
+          0.0122,
+          0.0154,
+          0.0286,
+          0.069,
+          0.0828,
+          0.0916,
+          0.1302,
+          0.2676
+        ]
+      }
+    },
+    "without_buffer": {
+      "cells": 380,
+      "clusters": {
+        "ns": 313,
+        "HH": 34,
+        "LL": 31,
+        "LH": 1,
+        "HL": 1
+      },
+      "significant_on_dependent_cells": 18,
+      "clusters_on_dependent_cells": {
+        "LL": 15,
+        "HH": 3
+      },
+      "vs_with_buffer": {
+        "common_cells": 380,
+        "agreement": 0.961,
+        "transitions": {
+          "HH→ns": 7,
+          "LL→ns": 7,
+          "ns→LL": 1
+        }
+      }
+    }
   }
 }

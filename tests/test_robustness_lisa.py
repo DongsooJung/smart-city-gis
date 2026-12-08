@@ -36,3 +36,18 @@ def test_why_lost_separates_fdr_cutoff_shift_from_higher_p():
     assert why["full_analysis_p_cutoff"] == 0.005
     assert why["p_still_below_full_cutoff"] == 1   # 셀 1: p 0.003, 문턱만 이동
     assert why["p_rose_above_full_cutoff"] == 1    # 셀 2: p 0.09로 상승
+
+
+def test_fixed_cutoff_relabels_by_p_and_quadrant():
+    lisa = pd.DataFrame(
+        {
+            "local_i": [2.0, 1.5, -1.0, 0.5, 0.0],
+            "p_value": [0.001, 0.004, 0.002, 0.02, 1.0],
+            "cluster": ["HH", "LL", "HL", "ns", "island"],
+        },
+        index=[1, 2, 3, 4, 5],
+    )
+    values = pd.Series([90.0, 10.0, 80.0, 70.0, 50.0], index=[1, 2, 3, 4, 5])
+    labels = ra._fixed_cutoff(lisa, values, cutoff=0.005)
+    # 1: 높고 I>0 → HH, 2: 낮고 I>0 → LL, 3: 높고 I<0 → HL, 4: p가 문턱 초과 → ns, 5: 섬 유지
+    assert labels.tolist() == ["HH", "LL", "HL", "ns", "island"]

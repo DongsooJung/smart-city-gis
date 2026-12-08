@@ -186,6 +186,46 @@ def _why_lost(full: pd.DataFrame, subset: pd.DataFrame) -> dict:
     }
 
 
+def _fixed_cutoff(lisa: pd.DataFrame, values: pd.Series, cutoff: float) -> pd.Series:
+    """BH를 다시 계산하지 않고 고정 p 문턱으로 군집 유형을 다시 매긴다.
+
+    사분면은 셀 값의 편차 부호(z)와 local I 부호로 정한다: local I = z·lag/m2이므로
+    lag의 부호 = local I 부호 × z 부호. 이웃이 없는 섬('island')은 그대로 둔다.
+    """
+    z = values.loc[lisa.index] - values.loc[lisa.index].mean()
+    lag_positive = (np.sign(lisa["local_i"]) * np.sign(z)) > 0
+    quadrant = np.where(z > 0, np.where(lag_positive, "HH", "HL"),
+                        np.where(lag_positive, "LH", "LL"))
+    labels = np.where(lisa["p_value"] <= cutoff, quadrant, "ns")
+    labels = np.where(lisa["cluster"] == "island", "island", labels)
+    return pd.Series(labels, index=lisa.index)
+
+
+def _fixed_cutoff_comparison(base, base_lisa, kept, lisa_kept, before, lisa_before) -> dict:
+    """전체 분석의 실제 BH 문턱을 모든 분석에 똑같이 적용해 비교한다.
+
+    셀 수가 바뀌면 BH 문턱도 바뀌어, 유의 셀 수의 차이가 군집 변화인지 문턱 변화인지
+    섞인다. 문턱을 고정하면 남는 차이는 순열 p값과 사분면의 변화뿐이다.
+    """
+    significant = base_lisa["cluster"].isin(["HH", "LL", "HL", "LH"])
+    cutoff = float(base_lisa.loc[significant, "p_value"].max())
+    full = _fixed_cutoff(base_lisa, base["walkability_score"], cutoff)
+    without_dependent = _fixed_cutoff(lisa_kept, kept["walkability_score"], cutoff)
+    without_buffer = _fixed_cutoff(lisa_before, before["walkability_score"], cutoff)
+    return {
+        "p_cutoff": round(cutoff, 4),
+        "all_cells": {k: int(v) for k, v in full.value_counts().items()},
+        "without_dependent_cells": {
+            "clusters": {k: int(v) for k, v in without_dependent.value_counts().items()},
+            "vs_all_cells": _cluster_change(full, without_dependent),
+        },
+        "without_buffer": {
+            "clusters": {k: int(v) for k, v in without_buffer.value_counts().items()},
+            "vs_with_buffer": _cluster_change(without_buffer, full),
+        },
+    }
+
+
 def _counts(lisa: pd.DataFrame) -> dict:
     return {k: int(v) for k, v in lisa["cluster"].value_counts().items()}
 
@@ -240,6 +280,9 @@ def lisa_edge_sensitivity(boundary, pois, graph, base, base_lisa) -> dict | None
             "vs_all_cells": _cluster_change(base_lisa["cluster"], lisa_kept["cluster"]),
             "lost_significance": _why_lost(base_lisa, lisa_kept),
         },
+        "fixed_cutoff": _fixed_cutoff_comparison(
+            base, base_lisa, kept, lisa_kept, before, lisa_before
+        ),
         "without_buffer": {
             "cells": len(before),
             "clusters": _counts(lisa_before),

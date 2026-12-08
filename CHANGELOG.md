@@ -7,6 +7,9 @@
   without the 81 edge-dependent cells and on the pre-buffer scores, with cluster
   transitions and, for cells that lose significance, whether their permutation p-value
   rose or only the Benjamini-Hochberg cutoff moved (`docs/research/robustness.md` §6).
+- `lisa_edge_sensitivity.fixed_cutoff`: the same comparisons with the full analysis's
+  Benjamini-Hochberg p cutoff applied to every run, so cluster changes are separated
+  from cutoff shifts caused by changing the number of cells.
 - `smartcity_gis.boundary`: `clip_inputs` rebuilds the inputs of a collection cut at
   the study boundary from a buffered one, in three modes (`previous_collector`: whole
   OSM ways that touch the area, as the unbuffered `way(bbox)` query returned them;

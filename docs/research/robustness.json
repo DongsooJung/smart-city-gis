@@ -187,5 +187,122 @@
         }
       ]
     }
+  },
+  "lisa_edge_sensitivity": {
+    "baseline": "previous_collector",
+    "threshold_points": 1.0,
+    "dependent_cells": 81,
+    "all_cells": {
+      "cells": 386,
+      "clusters": {
+        "ns": 330,
+        "HH": 27,
+        "LL": 27,
+        "LH": 1,
+        "HL": 1
+      },
+      "significant_on_dependent_cells": 15,
+      "clusters_on_dependent_cells": {
+        "LL": 12,
+        "HH": 3
+      }
+    },
+    "without_dependent_cells": {
+      "cells": 305,
+      "clusters": {
+        "ns": 283,
+        "LL": 15,
+        "HH": 6,
+        "HL": 1
+      },
+      "vs_all_cells": {
+        "common_cells": 305,
+        "agreement": 0.918,
+        "transitions": {
+          "HH→ns": 18,
+          "LL→ns": 3,
+          "ns→LL": 3,
+          "LH→ns": 1
+        }
+      },
+      "lost_significance": {
+        "cells": 22,
+        "full_analysis_p_cutoff": 0.0064,
+        "p_still_below_full_cutoff": 10,
+        "p_rose_above_full_cutoff": 12,
+        "p_before": [
+          0.0002,
+          0.0006,
+          0.0006,
+          0.0022,
+          0.0022,
+          0.0024,
+          0.0026,
+          0.003,
+          0.003,
+          0.003,
+          0.0034,
+          0.0034,
+          0.0036,
+          0.0038,
+          0.004,
+          0.004,
+          0.0042,
+          0.0044,
+          0.0046,
+          0.0064,
+          0.0064,
+          0.0064
+        ],
+        "p_after": [
+          0.0038,
+          0.0044,
+          0.005,
+          0.0052,
+          0.0052,
+          0.0056,
+          0.006,
+          0.0064,
+          0.0064,
+          0.0064,
+          0.0068,
+          0.007,
+          0.0094,
+          0.0098,
+          0.0122,
+          0.0154,
+          0.0286,
+          0.069,
+          0.0828,
+          0.0916,
+          0.1302,
+          0.2676
+        ]
+      }
+    },
+    "without_buffer": {
+      "cells": 380,
+      "clusters": {
+        "ns": 313,
+        "HH": 34,
+        "LL": 31,
+        "LH": 1,
+        "HL": 1
+      },
+      "significant_on_dependent_cells": 18,
+      "clusters_on_dependent_cells": {
+        "LL": 15,
+        "HH": 3
+      },
+      "vs_with_buffer": {
+        "common_cells": 380,
+        "agreement": 0.961,
+        "transitions": {
+          "HH→ns": 7,
+          "LL→ns": 7,
+          "ns→LL": 1
+        }
+      }
+    }
   }
 }

@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- `robustness_analysis.py` reports `lisa_edge_sensitivity`: LISA clusters rerun
+  without the 81 edge-dependent cells and on the pre-buffer scores, with cluster
+  transitions and, for cells that lose significance, whether their permutation p-value
+  rose or only the Benjamini-Hochberg cutoff moved (`docs/research/robustness.md` §6).
 - `smartcity_gis.boundary`: `clip_inputs` rebuilds the inputs of a collection cut at
   the study boundary from a buffered one, in three modes (`previous_collector`: whole
   OSM ways that touch the area, as the unbuffered `way(bbox)` query returned them;
